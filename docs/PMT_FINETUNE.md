@@ -563,3 +563,83 @@ comparable with theirs. Same recipe as `pmt_av2_nusc.yaml` except: geo splits; W
   classes after the fact.
 - Initialise from step 9000 or from the released weights.
 - GPU budget.
+
+## 4. Cross-window supervision on OpenScene (overfit10 A/B, 2026-11-29 – 12-01)
+
+**Question.** Does supervising a chunk with frames from *outside* its context window
+(`PMTIndexDatasetConfig.outside_supervision`, default off) make it render better away from that window?
+
+**Arms.** The two runs differ only in `outside_supervision` (checked: the `resolved.yaml` files differ in
+`run_id` and that field alone).
+
+| | A: frozen-4 | B: frozen-4 + outside |
+| --- | --- | --- |
+| Config | `pmt_openscene_overfit10_sweeps_frozen4.yaml` | `pmt_openscene_overfit10_sweeps_frozen4_outside.yaml` |
+| Run | `pmt-openscene-overfit10-sweeps-frozen-4ep` (started 2026-11-29) | `pmt-openscene-overfit10-sweeps-frozen-outside-4ep` (started 2026-11-30) |
+| Outside supervision | off | 2 sweep frames per camera, 0.25–2.5 s before or after the context window; RGB / LPIPS on the static layer + sky, on the pixels the context observed |
+
+Shared: 10 OpenScene geo-train runs, stem + ViT blocks 0–3 frozen, seed 38, 4 GPUs × batch 2, lr 5.7e-5,
+1000 steps (4 epochs × 250), all completed; checkpoints at steps 500 and 1000 and `last.ckpt`. Code: HEAD
+`435b2c9` plus the **uncommitted** cross-window and encoder-tuning changes (`training/cross_window.py`,
+`model/encoder_tuning.py` and edits to the dataset, schema, model, renderer and system).
+
+**Training-log `val/psnr`** (context-frame renders, 307 geo-val runs, 50 batches): no difference.
+
+| step | 249 | 499 | 749 | 999 |
+| --- | --- | --- | --- | --- |
+| A | 18.91 | 19.09 | 19.04 | **19.06** |
+| B | 19.29 | 18.93 | 18.96 | **19.01** |
+
+B's `train/outside_psnr` rose from 16.49 (steps 9–249) to 17.54 (steps 759–999). A does not log it.
+
+**E2: render quality outside a chunk's own window.** The script is `tools/e2_extrap.py` (`python tools/e2_extrap.py
+<out_dir> <log.pkl> <ckpt|released>`, moved from `outputs/e2/` on 2026-12-01 with no change to its contents). Launchers and results: `outputs/e2/` (`run_one_capped.sh`, `after_frozen_outside.sh`;
+gitignored). Each run used GPUs 0–3, capped at 25% memory per process.
+- Data: 22 OpenScene 2 Hz index logs. 10 are the overfit10 train runs (`logs_train.txt`); 12 are geo-val
+  runs (`logs_val.txt`), not trained on.
+- Chunks: the shipped predict chunking (`--n-frames 8`, 750 ms max gap, whole log).
+- Targets: keyframes that are not context frames, binned by time relative to the chunk's context span.
+  One target per (chunk, camera, bin, side).
+- Render: the chunk's merged static layer + observed sky, no dynamic layer.
+- Pixels: covered (the MoGe-3 label point is seen by a context frame of the chunk, within 5% + 0.5 m) and
+  static (not MOVABLE / EGO / SKY). The mask comes from labels only, so it is the same for both arms.
+- Scored with `last.ckpt` (step 1000) of each run, A on 2026-11-30 and B on 2026-12-01. Both arms score the
+  same 19,761 targets, paired by (log, chunk, camera, time).
+
+Mean PSNR on the mask, B − A. "Logs" = logs where B's mean is higher / logs with targets in that bin.
+
+| bin | train n | A | B | Δ | logs | val n | A | B | Δ | logs |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| inside window | 1110 | 19.71 | 19.94 | +0.23 | 10/10 | 1032 | 20.97 | 21.28 | +0.30 | 12/12 |
+| behind 0–0.5 s | 528 | 19.11 | 19.45 | +0.33 | 10/10 | 456 | 20.44 | 20.86 | +0.42 | 11/11 |
+| behind 0.5–1 s | 976 | 18.90 | 19.21 | +0.31 | 10/10 | 888 | 20.46 | 20.83 | +0.36 | 12/12 |
+| behind 1–2 s | 1032 | 18.35 | 18.65 | +0.30 | 10/10 | 936 | 20.02 | 20.36 | +0.34 | 12/12 |
+| behind 2–3 s | 1032 | 17.58 | 17.88 | +0.30 | 10/10 | 936 | 19.50 | 19.86 | +0.36 | 12/12 |
+| behind 3–5 s | 1031 | 16.91 | 17.15 | +0.24 | 10/10 | 935 | 19.06 | 19.43 | +0.37 | 12/12 |
+| ahead 0–0.5 s | 520 | 18.85 | 19.27 | +0.42 | 10/10 | 496 | 20.26 | 20.73 | +0.47 | 12/12 |
+| ahead 0.5–1 s | 1032 | 18.64 | 19.07 | +0.43 | 10/10 | 927 | 20.23 | 20.69 | +0.45 | 12/12 |
+| ahead 1–2 s | 1032 | 17.69 | 18.12 | +0.43 | 10/10 | 936 | 19.64 | 20.06 | +0.42 | 12/12 |
+| ahead 2–3 s | 1031 | 17.04 | 17.46 | +0.41 | 10/10 | 936 | 19.22 | 19.66 | +0.44 | 12/12 |
+| ahead 3–5 s | 1025 | 16.40 | 16.77 | +0.37 | 10/10 | 934 | 18.85 | 19.25 | +0.40 | 12/12 |
+| **all outside** | 9239 | 17.83 | 18.18 | **+0.35** | 10/10 | 8380 | 19.70 | 20.10 | **+0.40** | 12/12 |
+
+Per-log gain over all outside bins: +0.19 to +0.56 dB (train), +0.22 to +0.68 dB (val). The median rendered
+depth error `|d_render / d_label − 1|` matches between the arms to within 0.004 in every bin.
+
+**Reading.**
+- Outside supervision improves E2 PSNR by about +0.35 dB (train logs) and +0.40 dB (val logs), on every
+  log and in every bin. Depth is unchanged, so the gain is in appearance, not geometry.
+- It is mostly not specific to extrapolation. Targets inside the window gain +0.23 / +0.30 dB as well; the
+  outside bins gain about 0.1 dB more. Frames ahead of the window gain more than frames behind it.
+- `val/psnr` shows no gain. It scores the context frames themselves with the full render; E2 scores
+  non-context keyframes, static layer only, on covered static pixels. Whether that difference accounts
+  for the whole disagreement is not checked.
+
+**Caveats.** Single seed. Overfit setting: 1000 steps on 10 train runs. Only 12 held-out logs. The training
+code (cross-window, encoder tuning) is not committed. These numbers do not carry over to a full-data run.
+
+**Next.** The full-data run with outside supervision (`pmt_openscene_motion_sweeps_lora_lr10_outside.yaml`,
+run `pmt-openscene-motion-sweeps-lora-lr10-outside`, launched 2026-12-01, 2216 steps) is the full-data test.
+Its baseline arm is `pmt_openscene_motion_sweeps_lora_lr10.yaml`, which differs only in `outside_supervision`
+and has **not been run yet**. Without it, the full-data E2 result cannot be read as an outside-supervision
+effect.
