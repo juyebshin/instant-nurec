@@ -638,8 +638,64 @@ depth error `|d_render / d_label − 1|` matches between the arms to within 0.00
 **Caveats.** Single seed. Overfit setting: 1000 steps on 10 train runs. Only 12 held-out logs. The training
 code (cross-window, encoder tuning) is not committed. These numbers do not carry over to a full-data run.
 
-**Next.** The full-data run with outside supervision (`pmt_openscene_motion_sweeps_lora_lr10_outside.yaml`,
-run `pmt-openscene-motion-sweeps-lora-lr10-outside`, launched 2026-12-01, 2216 steps) is the full-data test.
-Its baseline arm is `pmt_openscene_motion_sweeps_lora_lr10.yaml`, which differs only in `outside_supervision`
-and has **not been run yet**. Without it, the full-data E2 result cannot be read as an outside-supervision
-effect.
+### Full-data run: LoRA + outside supervision (2026-12-01 – 12-02)
+
+**Run.** `pmt_openscene_motion_sweeps_lora_lr10_outside.yaml`, run `pmt-openscene-motion-sweeps-lora-lr10-outside`:
+443 OpenScene geo-train runs (sweeps index), stem + ViT blocks 0–3 frozen, LoRA rank 16 / alpha 16 on blocks 4–11
+at 10× lr, outside supervision as in arm B2. Seed 38, 4 GPUs × batch 2, lr 5.7e-5, 4 epochs = 2216 steps, all run;
+final weights `checkpoints/epoch=epoch=04-step=step=2216.ckpt` (= `last.ckpt`). 34.4 s/step, 21.2 h on GPUs 0–3.
+Same code state as the overfit10 runs (HEAD `435b2c9` + the uncommitted cross-window / encoder-tuning code).
+
+**Baseline.** `pmt-openscene-motion-4ep` (`pmt_openscene_motion.yaml`): full fine-tune on the 2 Hz index, no
+outside supervision; same seed, steps, batch, lr and val. **Confounded**: this run changes three things against it
+(sweeps train index, frozen-4 + LoRA, outside supervision). The single-variable baseline,
+`pmt_openscene_motion_sweeps_lora_lr10.yaml` (outside supervision off), has not been run.
+
+**Training-log `val/psnr`** (context-frame renders, 307 geo-val runs, 50 batches):
+
+| step | 553 | 1107 | 1661 | 2215 |
+| --- | --- | --- | --- | --- |
+| motion-4ep | 18.95 | 19.84 | 20.30 | **20.41** |
+| lora-lr10-outside | 19.11 | 20.14 | 20.04 | **20.20** |
+
+Train metrics over the last epoch are also behind (PSNR 20.85 vs 21.28, `primitive_distance` 1.77 vs 1.54, LPIPS
+0.285 vs 0.256): the LoRA run underfits rather than overfits. In overfit10, LoRA rank 16 (lr_scale 1) left the
+depth loss at 1.85 against 1.31 for the arms without LoRA, so the rank is the suspected limit; rank 64 is being
+tested on overfit10 (`pmt_openscene_overfit10_sweeps_lora_r64.yaml`, launched 2026-12-02).
+
+**E2** (`tools/e2_extrap.py`, same 22 logs and protocol as above). The step-2216 checkpoint was scored on
+2026-12-02 (`outputs/e2/full-lora-lr10-outside-2216/`); motion-4ep's `last.ckpt` on 2026-11-29
+(`outputs/e2/4ep-motion/`). Same 19,761 targets, paired. The last column is the overfit10 full fine-tune
+(`outputs/e2/full-4ep/`, sweeps index, no LoRA, no outside supervision) for reference.
+
+| bin | train n | motion-4ep | lora-out | Δ | logs | val n | motion-4ep | lora-out | Δ | logs | overfit10 full (val) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| inside window | 1110 | 19.06 | 19.97 | +0.91 | 10/10 | 1032 | 20.09 | 21.81 | +1.72 | 12/12 | 21.01 |
+| behind 0–0.5 s | 528 | 18.65 | 19.51 | +0.86 | 10/10 | 456 | 19.56 | 21.38 | +1.82 | 11/11 | 20.49 |
+| behind 0.5–1 s | 976 | 18.47 | 19.33 | +0.86 | 10/10 | 888 | 19.52 | 21.32 | +1.81 | 12/12 | 20.55 |
+| behind 1–2 s | 1032 | 17.90 | 18.76 | +0.86 | 10/10 | 936 | 19.04 | 20.81 | +1.77 | 12/12 | 20.09 |
+| behind 2–3 s | 1032 | 17.07 | 17.98 | +0.91 | 10/10 | 936 | 18.50 | 20.28 | +1.78 | 12/12 | 19.62 |
+| behind 3–5 s | 1031 | 16.30 | 17.28 | +0.99 | 10/10 | 935 | 18.00 | 19.78 | +1.78 | 12/12 | 19.22 |
+| ahead 0–0.5 s | 520 | 18.54 | 19.27 | +0.73 | 10/10 | 496 | 19.48 | 21.23 | +1.75 | 12/12 | 20.33 |
+| ahead 0.5–1 s | 1032 | 18.42 | 19.19 | +0.76 | 10/10 | 927 | 19.54 | 21.17 | +1.63 | 12/12 | 20.32 |
+| ahead 1–2 s | 1032 | 17.61 | 18.27 | +0.66 | 10/10 | 936 | 18.91 | 20.49 | +1.58 | 12/12 | 19.75 |
+| ahead 2–3 s | 1031 | 16.93 | 17.60 | +0.68 | 10/10 | 936 | 18.54 | 20.04 | +1.50 | 12/12 | 19.34 |
+| ahead 3–5 s | 1025 | 16.26 | 16.99 | +0.72 | 10/10 | 934 | 18.13 | 19.60 | +1.46 | 12/12 | 18.91 |
+| **all outside** | 9239 | 17.50 | 18.31 | **+0.80** | 10/10 | 8380 | 18.85 | 20.53 | **+1.68** | 12/12 | 19.80 |
+
+Per-log gain over all outside bins: +0.35 to +1.82 dB (train logs), +0.75 to +3.15 dB (val logs). Median depth
+error over all outside bins: 0.063 vs 0.066 (train logs), 0.065 vs 0.065 (val logs).
+
+**Reading.**
+- On E2 the LoRA + outside run beats motion-4ep on every log and bin, by +1.68 dB on the held-out val logs;
+  `val/psnr` goes the other way (−0.21). The two metrics disagree, as in overfit10.
+- Most of the E2 gain is probably the sweeps train index, not LoRA or outside supervision: the overfit10 full
+  fine-tune (sweeps, neither LoRA nor outside, 10 runs) already beats motion-4ep by +0.95 dB on val logs outside
+  the window. The overfit10 A/B puts outside supervision at about +0.4 dB in that setting. Neither is isolated at
+  full scale.
+- For the rendering-engine use (rendering a traffic-sim ego's camera views away from the logged ones), E2 is
+  the metric that matters, not `val/psnr`.
+
+**Caveats.** Single seed. Confounded against its baseline (three changes). The 10 E2 train logs are also in
+motion-4ep's training set; only the 12 val logs are held out. E2 scores the static layer only, on covered
+static pixels.
