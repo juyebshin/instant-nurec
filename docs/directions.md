@@ -91,6 +91,30 @@ legitimate: a neighbour sees surfaces from another viewpoint and cannot match vi
 **Caveats.** One log, one checkpoint, single seed. 80 steps per fit; the evidence is that parameters moved without
 improving held-out PSNR, not a convergence check.
 
+### Overlapping chunks do not help (2026-12-02, this log)
+
+`merge_compare.py` again with `--chunk-overlap-frames 4` (consecutive chunks share 4 frames per camera; results
+in `outputs/merge_diag/lora2216_overlap4/`, side-by-sides in `outputs/merge_diag/k0_vs_k4/`). Same checkpoint,
+log, 133 CAM_F0 frames, static layer + sky. Ownership and merge settings unchanged.
+
+| render | K = 0 colour-fitted | K = 0 raw | K = 4 colour-fitted | K = 4 raw |
+| --- | --- | --- | --- | --- |
+| chunks / static Gaussians before merge | 17 / 122.8 M | | 33 / 238.6 M | |
+| single chunk | 20.96 | 20.43 | **21.68** | 21.05 |
+| merge, margin 0 m | 17.47 | 16.68 | 17.42 | 16.60 |
+| merge, margin 5 m | 18.13 | 17.08 | 17.83 | 16.82 |
+| merge + voxel 20 M (= export) | not run | | **17.74** | 16.60 |
+
+- At K = 4 the margin keeps 53.2 M extra Gaussians (vs 23.9 M at K = 0), 116.5 M after ownership, 19.1 M after
+  voxelisation. The voxelised export renders as the unvoxelised merge does.
+- Overlap improves the single chunk by about 0.7 dB and does not improve the merge. The single − export gap is
+  3.9 dB (median per frame 3.82 dB; under 1 dB on 3 of 133 frames).
+- Neighbouring chunks now condition on 4 of the same frames and still disagree surface by surface. Seeing the same
+  images does not make their depth agree, so the fix is in training (B, C), not in the chunking. Ownership by
+  nearest camera also throws away the extra coverage overlap gives each chunk.
+
+Single log, single camera, single seed.
+
 ### The released weights on a PAI-AV clip (2026-12-02)
 
 `outputs/merge_diag/merge_compare_ncore.py` on the README demo clip (`000da9de-0ee5-465a-9a2d-e7e91d3016bb`, 20 s),
@@ -243,7 +267,8 @@ single seed stated.
 
 0. **The Gaussian FM plan** (Step 0 above) comes first; these directions feed its G-08 merge and E-cmp readout.
 1. **Direction A items 2 and 3** (ownership by observation quality, per-camera colour): no training, every
-   checkpoint. Item 1 (per-chunk alignment) is ruled out on the one log measured.
+   checkpoint. Item 1 (per-chunk alignment) is ruled out on the one log measured, and so is chunk overlap
+   (`--chunk-overlap-frames 4`, 2026-12-02).
 2. **Directions B and C are the main path.** The disagreement is per surface and grows with range, so only
    predictions that agree remove it: a pairwise consistency loss (B) first, the streaming model (C) as the research
    step if B leaves a gap.
