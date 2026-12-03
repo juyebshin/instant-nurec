@@ -115,6 +115,32 @@ log, 133 CAM_F0 frames, static layer + sky. Ownership and merge settings unchang
 
 Single log, single camera, single seed.
 
+### Longer chunks (T = 18) do not help either (2026-12-03, this log)
+
+`merge_compare.py` with `--n-frames 18` (no overlap; results in `outputs/merge_diag/lora2216_T18/`). Same
+checkpoint, log, frames and merge settings. Fewer, longer chunks: 8 chunks / 7 boundaries instead of 17 / 16, as
+the PAI-AV demo uses 18 frames per chunk. The checkpoint was fine-tuned at T = 8 only; the released weights were
+trained at T ∈ {8, 12, 18} (paper §4.2).
+
+| render (colour-fitted, raw) | T = 8 | T = 8, K = 4 | **T = 18** |
+| --- | --- | --- | --- |
+| chunks / boundaries | 17 / 16 | 33 / 32 | 8 / 7 |
+| static Gaussians per chunk | 6.7–7.9 M | about 7 M | 15.7–15.8 M |
+| single chunk | 20.96 (20.43) | 21.68 (21.05) | 20.22 (19.58) |
+| merge, margin 0 m | 17.47 (16.68) | 17.42 (16.60) | 18.18 (16.97) |
+| merge, margin 5 m | 18.13 (17.08) | 17.83 (16.82) | **18.25** (16.88) |
+| merge + voxel 20 M (= export) | not run | 17.74 (16.60) | **17.88** (16.32) |
+| single − margin 5 m | 2.83 | 3.85 | 1.97 |
+
+- Fewer boundaries barely move the merged scene: margin 5 m 18.13 → 18.25, export 17.74 → 17.88.
+- The gap shrinks mostly because the single chunk loses 0.74 dB at T = 18, a window length this checkpoint never
+  trained on.
+- Per frame, single − export: median 2.29 dB, under 1 dB on 18 of 133 frames (3 of 133 at T = 8, K = 4).
+- Neither chunking change (overlap, length) fixes the merge on this checkpoint. A fair T = 18 test needs a
+  checkpoint trained at T = 18 (or at varying T, as the paper does).
+
+Single log, single camera, single seed.
+
 ### The released weights on a PAI-AV clip (2026-12-02)
 
 `outputs/merge_diag/merge_compare_ncore.py` on the README demo clip (`000da9de-0ee5-465a-9a2d-e7e91d3016bb`, 20 s),
@@ -123,8 +149,12 @@ released `pa-multiview` 1.1.0, 3 cameras, 18 frames per chunk: **2 chunks, one b
 the boundary: 24.68 vs 23.57 (−1.12 dB). The margin's extra Gaussians appear as dark floaters in front of nearby
 structures. The released weights also pay for independent chunks, but this clip cannot say how much on a log like
 the OpenScene one: one boundary instead of 16, 5 % margin-extra Gaussians instead of 39 %, and a different rig, data,
-camera count and window length. Running the released weights on the same OpenScene log is the comparable test; not
-done.
+camera count and window length. Running the released weights on the same OpenScene log is the comparable test. Done 2026-12-02/03
+(`outputs/merge_diag/released_os_00885{,_3cam}/`): the released weights are not usable there. Their single chunk
+renders at 16.84 dB raw with all 8 cameras and 16.02 with 3 (CAM_F0, L0, R0), against 20.43 for the fine-tune;
+chunks 0, 3, 5, 10 and 11 collapse into blur with either camera set. Their merge then loses little (3 cameras:
+export 16.19 vs single 16.81, colour-fitted) because the single chunk has little detail to lose, so the released
+merge cannot be compared with the fine-tune's on this log.
 
 ## Direction A: fix the merge
 
@@ -161,11 +191,59 @@ meet at a seam. The disagreement itself is removed only by Directions B and C.
 Change the training so that two chunks of the same log predict the same surface in the same place. Needs a
 training run and an eval against a baseline checkpoint (`.claude/rules/experiments.md`).
 
-**Related, already built.** Outside supervision (`PMTIndexDatasetConfig.outside_supervision`, `training/cross_window.py`)
-renders one chunk's static layer into frames 0.25–2.5 s outside its window. It makes a chunk extrapolate better
-(§4 of `PMT_FINETUNE.md`: +0.35 to +0.40 dB E2 on overfit10; the full-data run is confounded). It supervises each
-chunk against the images, not chunks against each other, so it reduces each chunk's error but does not make two
-chunks' errors agree.
+### Outside supervision, already built: what it regularises
+
+`PMTIndexDatasetConfig.outside_supervision` (sampling `datasets/pmt_index.py::_sample_outside`, mask
+`training/cross_window.py`, wiring `training/system.py::forward_losses`). Training only.
+
+**How the loss is computed.**
+1. *Frames.* Per camera, `frames_per_camera` (default 2) depthless frames (OpenScene: the 10 Hz sweeps) whose time
+   is 0.25–2.5 s before the window's first or after its last context frame; the side is drawn at random among the
+   sides that have frames. They join the item's supervision frames.
+2. *Render.* The chunk's prediction, made from its own context frames only, is rendered into those cameras: static
+   layer and sky only, since the motion layer says nothing outside the window.
+3. *Mask (INVALID, no loss).* The ego vehicle; annotated boxes moving faster than 0.5 m/s or of an always-moving
+   class (projected, dilated); and pixels whose rendered point (opacity > 0.5, at the expected distance) no context
+   frame observed (`observed_space_mask`). A point counts as observed if it projects into some context frame and lies
+   on or in front of that frame's depth label (≤ label × 1.05 + 0.5 m), or the label there is sky. Floaters in
+   observed free space are therefore supervised; surfaces the context never saw are not.
+4. *Loss.* The normal render losses on the kept pixels: RGB MSE and LPIPS (masked pixels are replaced by the
+   target, so they add nothing). Render-distance does not fire: the frames have no depth label. The gradient goes
+   through the rasteriser to the Gaussians' positions, scales, opacities and colours, then into the decoder and
+   the (unfrozen part of the) encoder.
+
+**What it is expected to teach.** Photometric agreement from cameras 0.25–2.5 s away (about 3–25 m of baseline at
+urban speed). Depth that is wrong but invisible from the context cameras shows up as parallax error there. So it
+should teach correct depth indirectly, remove floaters and fix occlusion order in observed space, and stop
+surfaces that are textured to look right only from the input views.
+
+**What it did** (overfit10 frozen-4 A/B, step 1000, single seed; `PMT_FINETUNE.md` §4).
+- E2 outside the window: +0.35 dB (train logs), +0.40 dB (val logs), on every log and in every bin.
+- Targets inside the window gained +0.23 / +0.30 dB too, and the median rendered depth error matched the
+  baseline to within 0.004 in every bin. The gain is mostly appearance (colour, sharpness, fewer floaters in front
+  of surfaces), not geometry.
+- Likely reasons: RGB is a weak depth signal on textureless road and sky, and MSE / LPIPS can also be reduced by
+  blurring; 2 outside frames per camera against the inside supervision is a small share of the loss.
+- The mask is computed from the *predicted* depth, so pushing a badly rendered surface behind the observed one
+  removes it from the loss. The kept-pixel fraction (`train/outside_kept_frac`) stays flat over training
+  (0.77, 0.82, 0.79, 0.80 per 250 steps), so the model does not learn to exploit that.
+
+**Why it does not fix the merge.**
+- It trains the right situation. In the merge, chunk *i+1*'s Gaussians are seen from chunk *i*'s cameras, which
+  are 0–3.5 s before chunk *i+1*'s window: the "behind" case outside supervision trains. The cross-chunk fit in
+  "Cause" (chunk *i+1* rendered into chunk *i*'s frames: 18.9 vs 22.6 dB) measures the same quantity.
+- It is anchored to images, not to the other chunk. Two chunks agree only as far as each is right, and the
+  residual depth error (±5–10 % at 10–40 m between neighbours) stays as disagreement. On the evidence above it does
+  not move depth.
+- It was already on. The checkpoint measured in this document (`pmt-openscene-motion-sweeps-lora-lr10-outside`,
+  step 2216) was trained with it and still loses 3.5–3.9 dB in the merge. Expect gains of the order of its E2 gain
+  (about 0.4 dB), not the 3–4 dB gap.
+
+**Before building more.** A cheap check is whether outside supervision *can* move depth: more outside frames per
+camera, a larger offset range, or LPIPS off on outside frames, judged by the E2 depth error, not only E2 PSNR.
+
+The options below add what it lacks, a loss on agreement itself. They combine with it: images as the anchor,
+agreement as the constraint, so that two chunks cannot agree on a wrong answer.
 
 **Options**, cheapest first:
 1. **Paired-window consistency loss.** Sample two overlapping or adjacent windows of the same log in one training
@@ -267,8 +345,8 @@ single seed stated.
 
 0. **The Gaussian FM plan** (Step 0 above) comes first; these directions feed its G-08 merge and E-cmp readout.
 1. **Direction A items 2 and 3** (ownership by observation quality, per-camera colour): no training, every
-   checkpoint. Item 1 (per-chunk alignment) is ruled out on the one log measured, and so is chunk overlap
-   (`--chunk-overlap-frames 4`, 2026-12-02).
+   checkpoint. Item 1 (per-chunk alignment) is ruled out on the one log measured, and so are chunk overlap
+   (`--chunk-overlap-frames 4`, 2026-12-02) and longer chunks at inference (`--n-frames 18`, 2026-12-03).
 2. **Directions B and C are the main path.** The disagreement is per surface and grows with range, so only
    predictions that agree remove it: a pairwise consistency loss (B) first, the streaming model (C) as the research
    step if B leaves a gap.
