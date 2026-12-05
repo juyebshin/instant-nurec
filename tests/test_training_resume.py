@@ -325,7 +325,7 @@ def test_mid_epoch_checkpoint_resume_has_no_replay_and_preserves_schedule(tmp_pa
 
     assert checkpoint_path.is_file()
     assert not Path(f"{checkpoint_path}.tmp").exists()
-    assert interrupted_datamodule.state_dict() == {"next_train_batch_idx": 3}
+    assert interrupted_datamodule.state_dict() == {"next_train_batch_idx": 3, "next_train_batch_epoch": 0}
     assert [record["batch_idx"] for record in interrupted_records] == [0, 1, 2]
     assert [record["global_step"] for record in interrupted_records] == [0, 1, 2]
 
@@ -352,6 +352,60 @@ def test_mid_epoch_checkpoint_resume_has_no_replay_and_preserves_schedule(tmp_pa
     assert [record["lr"] for record in combined] == pytest.approx([record["lr"] for record in uninterrupted_records])
 
 
+def test_step_checkpoint_on_last_batch_of_epoch_resumes_next_epoch_in_full(tmp_path, monkeypatch) -> None:
+    # Regression (2026-12-05): a step checkpoint on an epoch's last batch stored cursor = epoch length; Lightning
+    # resumed it in the next epoch, which then skipped all of its batches (and the lr schedule jumped one epoch).
+    monkeypatch.setattr(
+        training_data_module,
+        "InstantNuRecDataBatch",
+        SimpleNamespace(collate_fn=default_collate),
+    )
+
+    def two_epoch_trainer(callbacks: list[Callback]) -> Trainer:
+        return Trainer(
+            accelerator="cpu",
+            devices=1,
+            max_epochs=2,
+            callbacks=callbacks,
+            logger=False,
+            enable_model_summary=False,
+            enable_progress_bar=False,
+            num_sanity_val_steps=0,
+            limit_val_batches=0,
+            deterministic=True,
+            reload_dataloaders_every_n_epochs=1,
+        )
+
+    interrupted_datamodule = _ToyTrainingDataModule(_toy_config())
+    step_checkpoint = ModelCheckpoint(
+        dirpath=tmp_path, filename="{step}", every_n_train_steps=8, save_top_k=-1, save_on_train_epoch_end=False
+    )
+    one_epoch = two_epoch_trainer([ResumableDataModuleCallback(interrupted_datamodule), step_checkpoint])
+    one_epoch.fit_loop.max_epochs = 1
+    one_epoch.fit(_ResumeProbe([]), datamodule=interrupted_datamodule)
+    checkpoint_path = tmp_path / "step=8.ckpt"
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    datamodule_state = checkpoint[type(interrupted_datamodule).__qualname__]
+    assert datamodule_state == {"next_train_batch_idx": 8, "next_train_batch_epoch": 0}
+
+    resumed_records: list[dict[str, float | int]] = []
+    resumed_datamodule = _ToyTrainingDataModule(_toy_config())
+    two_epoch_trainer([ResumableDataModuleCallback(resumed_datamodule)]).fit(
+        _ResumeProbe(resumed_records), datamodule=resumed_datamodule, ckpt_path=checkpoint_path
+    )
+    uninterrupted_records: list[dict[str, float | int]] = []
+    uninterrupted_datamodule = _ToyTrainingDataModule(_toy_config())
+    two_epoch_trainer([ResumableDataModuleCallback(uninterrupted_datamodule)]).fit(
+        _ResumeProbe(uninterrupted_records), datamodule=uninterrupted_datamodule
+    )
+
+    expected = uninterrupted_records[8:]
+    assert [record["batch_idx"] for record in resumed_records] == list(range(8))
+    assert [record["global_step"] for record in resumed_records] == list(range(8, 16))
+    assert [record["sample"] for record in resumed_records] == [record["sample"] for record in expected]
+    assert [record["lr"] for record in resumed_records] == pytest.approx([record["lr"] for record in expected])
+
+
 def test_validation_preemption_restarts_full_validation_without_train_replay(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(
         training_data_module,
@@ -374,7 +428,7 @@ def test_validation_preemption_restarts_full_validation_without_train_replay(tmp
 
     assert sorted(sample for _, _, sample in interrupted_train) == list(range(8))
     assert [sample for _, _, sample in interrupted_validation] == [0, 1, 2]
-    assert interrupted_datamodule.state_dict() == {"next_train_batch_idx": 8}
+    assert interrupted_datamodule.state_dict() == {"next_train_batch_idx": 8, "next_train_batch_epoch": 0}
 
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     validation_progress = checkpoint["loops"]["fit_loop"]["epoch_loop.val_loop.batch_progress"]

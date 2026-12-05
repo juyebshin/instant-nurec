@@ -122,14 +122,23 @@ class TrainingDataModule(LightningDataModule):
         self.train_dataset: NCoreInstantNuRecDataset | NCoreMixtureDataset | None = None
         self.val_dataset: NCoreInstantNuRecDataset | NCoreMixtureDataset | None = None
         self._next_train_batch_idx = 0
+        # Epoch the cursor belongs to. A step checkpoint saved on an epoch's last batch holds that epoch's full length
+        # as the cursor; Lightning resumes it in the *next* epoch, where the cursor must not apply. None = unknown
+        # (checkpoints written before the epoch was recorded): the cursor applies as before.
+        self._next_train_batch_epoch: int | None = None
 
-    def state_dict(self) -> dict[str, int]:
-        """Persist the first not-yet-completed train batch for mid-epoch resume."""
+    def state_dict(self) -> dict[str, int | None]:
+        """Persist the first not-yet-completed train batch (and its epoch) for mid-epoch resume."""
 
-        return {"next_train_batch_idx": self._next_train_batch_idx}
+        return {
+            "next_train_batch_idx": self._next_train_batch_idx,
+            "next_train_batch_epoch": self._next_train_batch_epoch,
+        }
 
     def load_state_dict(self, state_dict: dict) -> None:
         self._next_train_batch_idx = int(state_dict.get("next_train_batch_idx", 0))
+        epoch = state_dict.get("next_train_batch_epoch")
+        self._next_train_batch_epoch = None if epoch is None else int(epoch)
 
     def _make_dataset(self, dataset_config):
         if isinstance(dataset_config, PMTIndexDatasetConfig):
@@ -158,6 +167,10 @@ class TrainingDataModule(LightningDataModule):
         if trainer is not None:
             self.train_dataset.set_rng_epoch(trainer.current_epoch)
             self.train_dataset.set_epoch(trainer.current_epoch)
+            if self._next_train_batch_epoch is not None and self._next_train_batch_epoch != trainer.current_epoch:
+                # Cursor from an epoch Lightning has since closed (step checkpoint on that epoch's last batch).
+                self._next_train_batch_idx = 0
+                self._next_train_batch_epoch = None
 
         if self._next_train_batch_idx:
             logger.info("Skipping %d completed train batches after resume.", self._next_train_batch_idx)
@@ -238,13 +251,15 @@ class ResumableDataModuleCallback(Callback):
         self._datamodule = weakref.ref(datamodule)
 
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx: int) -> None:
-        del trainer, pl_module, outputs, batch
+        del pl_module, outputs, batch
         if (datamodule := self._datamodule()) is not None:
             # Lightning resumes with an epoch-global batch_idx, including after
             # repeated mid-epoch interruptions.
             datamodule._next_train_batch_idx = batch_idx + 1
+            datamodule._next_train_batch_epoch = trainer.current_epoch
 
     def on_train_epoch_end(self, trainer, pl_module) -> None:
         del trainer, pl_module
         if (datamodule := self._datamodule()) is not None:
             datamodule._next_train_batch_idx = 0
+            datamodule._next_train_batch_epoch = None
