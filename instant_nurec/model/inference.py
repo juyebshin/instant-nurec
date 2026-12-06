@@ -275,7 +275,10 @@ class KelvinInferenceModel(nn.Module):
         self,
         context: list[DataAndRenderingBatch],
         cuboid_tracks: list[CuboidTracks] | None = None,
+        own_sensor_idxs: set[int] | None = None,
     ) -> list[KelvinInstantNuRecPrimitive]:
+        """``own_sensor_idxs`` (None: all) keeps only the static Gaussians of those sensors' pixels; every context
+        image still enters the model. Dynamic layers are not filtered (``PrimitiveMergeConfig.own_camera_ids``)."""
         if self.motion_source == "learned":
             cuboid_tracks = None
         primitives: list[KelvinInstantNuRecPrimitive] = []
@@ -299,7 +302,13 @@ class KelvinInferenceModel(nn.Module):
             dynamic_mask, warped_points, motion_time_bounds = self._compute_motion(
                 output.positions, output.semantic_class, rendering, tracks, output.source_indices, target_timestamps
             )
-            static_idx = torch.where(~dynamic_mask.reshape(-1))[0]
+            static_mask = ~dynamic_mask
+            if own_sensor_idxs is not None:
+                assert static_mask.dim() == 3, "own_sensor_idxs needs pixel-aligned (V, H, W) outputs"
+                sensor_idxs = [meta.unique_sensor_idx for meta in unpack_optional(batch.data.camera).meta]
+                own_view = torch.tensor([i in own_sensor_idxs for i in sensor_idxs], device=static_mask.device)
+                static_mask = static_mask & own_view[:, None, None]
+            static_idx = torch.where(static_mask.reshape(-1))[0]
             static_layer = KelvinStaticLayer(
                 positions=output.positions[0].reshape(-1, 3)[static_idx],
                 rotations=output.rotations[0].reshape(-1, 4)[static_idx],

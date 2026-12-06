@@ -34,6 +34,15 @@ class PrimitiveMergeConfig(BaseConfigSchema):
         description="Maximum distance in meters between the distances from one GS to non-owned chunks and owned chunks",
         ge=0.0,
     )
+    own_camera_ids: list[str] | None = Field(
+        default=None,
+        description="Off (None): every context camera's Gaussians are kept and every context camera's frustum takes "
+        "part in ownership, the released behaviour. Set: the model still reads every context camera, but only "
+        "the static Gaussians predicted from these cameras' pixels are kept, and only these cameras' frusta decide "
+        "ownership (e.g. the forward cameras of an 8-camera rig, whose rear cameras otherwise claim the space ahead "
+        "of earlier chunks). Dynamic layers are not filtered. Each id must be a context camera.",
+        min_length=1,
+    )
     enable_voxelization: bool = Field(
         default=False,
         description="Whether to apply KL-optimal voxelization to merge nearby Gaussians post-merge",

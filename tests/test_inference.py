@@ -212,6 +212,19 @@ def test_reconstruct_drops_movable_pixels_in_semantic_only_mode():
     assert len(out[0].static_layer) == V * H * W - 1
 
 
+def test_reconstruct_own_sensor_idxs_keeps_only_those_views_static_gaussians():
+    V, H, W = 3, 2, 2
+    core = _FakeStaticCore(B=1, V=V, H=H, W=W, n_cams=1, dynamic_pixel_idx=5)  # pixel 5 is in view 1
+    adapter = _make_adapter(core)
+
+    out = adapter.reconstruct([_fake_batch(V, H, W)], cuboid_tracks=None, own_sensor_idxs={1})
+
+    view1 = torch.arange(V * H * W * 3, dtype=torch.float32).reshape(V, H * W, 3)[1]
+    keep = torch.ones(H * W, dtype=torch.bool)
+    keep[5 - H * W] = False  # the MOVABLE pixel stays out of the static layer
+    torch.testing.assert_close(out[0].static_layer.positions, view1[keep])
+
+
 def test_reconstruct_with_tracks_keeps_unassociated_movable_gaussians(monkeypatch):
     from types import SimpleNamespace
 

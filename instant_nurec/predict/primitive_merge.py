@@ -110,18 +110,24 @@ def merge_context_batch(
 def build_world_camera_frustums(
     batch: InstantNuRecDataBatch,
     batch_rig_transforms: list[torch.Tensor],
+    own_sensor_idxs: set[int] | None = None,
 ) -> list[list[CameraFrustum]]:
     """
     Build camera frustums per chunk in world space for distance checks and merging strategies.
+    With ``own_sensor_idxs``, only the frames of those sensors get a frustum.
     """
     batch_camera_frustums: list[list[CameraFrustum]] = []
     for b_idx, batch_data in enumerate(batch.context):
         rendering_data = unpack_optional(unpack_optional(batch_data.rendering).camera)
+        frame_meta = unpack_optional(batch_data.data.camera).meta
+        assert len(frame_meta) == rendering_data.b, (len(frame_meta), rendering_data.b)
         camera_frustums: list[CameraFrustum] = []
         rig_T = batch_rig_transforms[b_idx].to(
             device=rendering_data.poses_tquat_startend.device, dtype=torch.float32
         )
         for frame_idx in range(rendering_data.b):
+            if own_sensor_idxs is not None and frame_meta[frame_idx].unique_sensor_idx not in own_sensor_idxs:
+                continue
             global_T_sensor = rig_T @ tquat_to_se3_matrix(rendering_data.poses_tquat_startend[frame_idx])
             camera_model_parameters = cast(
                 ConcreteCameraModelParametersUnion, rendering_data.sensor_model_parameters[frame_idx]
@@ -294,6 +300,7 @@ class KelvinPrimitiveMerge:
         self,
         primitives_list: list[KelvinInstantNuRecPrimitive],
         batch: InstantNuRecDataBatch,
+        own_sensor_idxs: set[int] | None = None,
     ) -> tuple[KelvinInstantNuRecPrimitive, InstantNuRecDataBatch]:
         """
         Merge primitives from consecutive chunks (non-overlapping by default; see chunk_overlap_frames) into a
@@ -301,7 +308,8 @@ class KelvinPrimitiveMerge:
 
         Stage 1 transforms each primitive into the reference frame (first chunk) so they can be
         concatenated; stage 2 dispatches to ``merge_processed_primitives``; stage 3 stitches the
-        per-chunk batches into a single merged batch.
+        per-chunk batches into a single merged batch. ``own_sensor_idxs`` (None: all) limits the frusta that decide
+        ownership to those sensors' frames (``PrimitiveMergeConfig.own_camera_ids``).
         """
         assert len(primitives_list) > 0, "No primitives to merge"
         logger.info(f"Merging {len(primitives_list)} chunks ({sum(len(p) for p in primitives_list)} Gaussians)")
@@ -314,7 +322,9 @@ class KelvinPrimitiveMerge:
                 batch_rig_transforms[b_idx].to(device=primitive.device(), dtype=torch.float32)
             )
 
-        merged_primitive = self.merge_processed_primitives(primitives_list, batch_rig_transforms, batch)
+        merged_primitive = self.merge_processed_primitives(
+            primitives_list, batch_rig_transforms, batch, own_sensor_idxs
+        )
         merged_primitive = self._maybe_voxelize_static_layer(merged_primitive)
 
         logger.info(f"Merged {len(primitives_list)} primitives into {repr(merged_primitive)}")
@@ -402,12 +412,16 @@ class KelvinPrimitiveMerge:
         return ref_matrices, y_inv_matrices
 
     def merge_processed_primitives(
-        self, all_primitives: list[KelvinInstantNuRecPrimitive], batch_rig_transforms: list[torch.Tensor], batch: InstantNuRecDataBatch
+        self,
+        all_primitives: list[KelvinInstantNuRecPrimitive],
+        batch_rig_transforms: list[torch.Tensor],
+        batch: InstantNuRecDataBatch,
+        own_sensor_idxs: set[int] | None = None,
     ) -> KelvinInstantNuRecPrimitive:
         if len(all_primitives) == 1:
             return all_primitives[0]
 
-        batch_camera_frustums = build_world_camera_frustums(batch, batch_rig_transforms)
+        batch_camera_frustums = build_world_camera_frustums(batch, batch_rig_transforms, own_sensor_idxs)
 
         all_static_layers: list[KelvinStaticLayer] = []
         all_dynamic_layers: list[KelvinDynamicLayer] = []

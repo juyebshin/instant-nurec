@@ -40,6 +40,7 @@ from instant_nurec.predict.render_video import encode_video, render_reference_vi
 from instant_nurec.primitives.base import BaseInstantNuRecPrimitive
 from instant_nurec.primitives.kelvin_primitive import KelvinInstantNuRecPrimitive
 from instant_nurec.utils.batch import DataAndRenderingBatch, InstantNuRecDataBatch
+from instant_nurec.utils.misc import unpack_optional
 from instant_nurec.utils.types import RigTrajectories
 
 
@@ -67,26 +68,44 @@ class GaussiansInstantNuRecSystem(nn.Module):
     def device(self) -> torch.device:
         return next(self.parameters()).device
 
-    def forward(self, batch: InstantNuRecDataBatch) -> list[BaseInstantNuRecPrimitive]:
+    def forward(
+        self, batch: InstantNuRecDataBatch, own_sensor_idxs: set[int] | None = None
+    ) -> list[BaseInstantNuRecPrimitive]:
         cuboid_tracks = None
         if batch.cuboid_tracks is not None:
             cuboid_tracks = [CuboidTracks.Factory.from_pack(ct) for ct in batch.cuboid_tracks]
 
         batch.context = self.model.prepare_context(batch.context)
-        return self.model.reconstruct(batch.context, cuboid_tracks)
+        return self.model.reconstruct(batch.context, cuboid_tracks, own_sensor_idxs=own_sensor_idxs)
+
+    def _own_sensor_idxs(self) -> set[int] | None:
+        """Sensor indices of ``primitive_merge.own_camera_ids``; None when that is off or merge is off."""
+        merge_config = self.predict_config.primitive_merge
+        if not merge_config.enabled or merge_config.own_camera_ids is None:
+            return None
+        dataset = unpack_optional(self.datamodule.predict_dataset)
+        if hasattr(dataset, "all_context_camera_ids"):  # NCore
+            sensor_idx = {c.camera_id: c.unique_sensor_idx for c in dataset.all_context_camera_ids}
+        else:  # PMT index: sensors numbered by their position in camera_ids
+            sensor_idx = {c: i for i, c in enumerate(dataset.config.camera_ids)}
+        unknown = [c for c in merge_config.own_camera_ids if c not in sensor_idx]
+        if unknown:
+            raise ValueError(f"own_camera_ids {unknown} are not context cameras {list(sensor_idx)}")
+        return {sensor_idx[c] for c in merge_config.own_camera_ids}
 
     def predict_step(self, batch: InstantNuRecDataBatch) -> dict[str, list[BaseInstantNuRecPrimitive] | InstantNuRecDataBatch]:
         # In the future maybe rendering data is not required any more for model forwarding.
         batch.maybe_compute_rendering_data(device=self.device)
 
         _CHUNK_SIZE = 1  # not a config knob; the model expects B=1.
+        own_sensor_idxs = self._own_sensor_idxs()
         primitives_list: list[BaseInstantNuRecPrimitive] = []
 
         inner_batch_idx: int = 0
         progress_bar = tqdm(total=len(batch), desc="Predicting in chunks")
         while inner_batch_idx < len(batch):
             batch_chunk = batch[inner_batch_idx : inner_batch_idx + _CHUNK_SIZE]
-            primitives_chunk_list = self.forward(batch_chunk)
+            primitives_chunk_list = self.forward(batch_chunk, own_sensor_idxs)
             context_rig_list = batch_chunk.context_rig if batch_chunk.context_rig is not None else None
             for i in range(len(primitives_chunk_list)):
                 context_rig_i = context_rig_list[i] if context_rig_list is not None else None
@@ -101,7 +120,9 @@ class GaussiansInstantNuRecSystem(nn.Module):
         # Merge the primitives if enabled
         if self.predict_config.primitive_merge.enabled:
             primitive_merge = KelvinPrimitiveMerge(self.predict_config.primitive_merge)
-            merged_primitive, batch = primitive_merge.merge_primitives_and_batch(primitives_list, batch)
+            merged_primitive, batch = primitive_merge.merge_primitives_and_batch(
+                primitives_list, batch, own_sensor_idxs
+            )
             primitives_list = [merged_primitive]
 
         # Release memory if possible

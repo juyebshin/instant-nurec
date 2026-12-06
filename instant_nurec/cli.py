@@ -160,6 +160,19 @@ def make_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--own-camera-id",
+        dest="own_camera_ids",
+        metavar="CAMERA_ID",
+        type=str,
+        action="append",
+        default=None,
+        help=(
+            "With --merge: keep only the static Gaussians of these context cameras (repeat the flag once per "
+            "camera) and let only their frusta decide chunk ownership. Every context camera still enters the "
+            "model. If omitted, all context cameras' Gaussians are kept and all of them own (released behaviour)."
+        ),
+    )
+    parser.add_argument(
         "--camera-id",
         dest="camera_ids",
         metavar="CAMERA_ID",
@@ -281,6 +294,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--save-video-frames requires --render-video")
     if args.save_video_opacity and not args.render_video:
         parser.error("--save-video-opacity requires --render-video")
+    if args.own_camera_ids is not None and not args.merge:
+        parser.error("--own-camera-id requires --merge")
     if args.render_video and not args.merge:
         parser.error("--render-video requires --merge so one complete scene is rendered")
     if args.max_chunks <= 0:
@@ -391,6 +406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 enabled=args.merge,
                 enable_voxelization=args.merge,
                 target_n_gaussians=args.n_gaussians,
+                own_camera_ids=args.own_camera_ids,
             ),
             render_preview=args.render_preview,
             render_video=args.render_video,
@@ -475,6 +491,7 @@ def _main_index(args: argparse.Namespace, parser: argparse.ArgumentParser, profi
                 enabled=args.merge,
                 enable_voxelization=args.merge,
                 target_n_gaussians=args.n_gaussians,
+                own_camera_ids=args.own_camera_ids,
             ),
             render_preview=args.render_preview,
             render_video=args.render_video,
