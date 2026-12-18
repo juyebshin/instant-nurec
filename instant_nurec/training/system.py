@@ -20,6 +20,7 @@ from instant_nurec.datasets.tracks import CuboidTracks, TrackFlags
 from instant_nurec.model.kelvin import KelvinInstantNuRec
 from instant_nurec.model.blocks.dav3 import convert_dav3_state_dict
 from instant_nurec.primitives.kelvin_primitive import KelvinSemanticClass
+from instant_nurec.training.cross_window import invalidate_unobserved
 from instant_nurec.training.losses import LossReturn, TrainingLosses
 from instant_nurec.training.optim import CosineWithWarmupPBScheduler, make_optimizer
 from instant_nurec.training.renderer import render_supervision
@@ -82,10 +83,18 @@ class TrainingSystem(LightningModule):
         self.validation_psnr = PeakSignalNoiseRatio(data_range=1)
 
     def configure_optimizers(self):
-        optimizer, implementation = make_optimizer(
-            (parameter for parameter in self.model.parameters() if parameter.requires_grad),
-            self.config.system.optimizer,
-        )
+        parameters = (parameter for parameter in self.model.parameters() if parameter.requires_grad)
+        lora = self.config.model.encoder_lora
+        if lora is not None and lora.lr_scale != 1.0:  # LoRA factors in their own group at a scaled lr
+            named = [(name, p) for name, p in self.model.named_parameters() if p.requires_grad]
+            parameters = [
+                {"params": [p for name, p in named if ".lora_" not in name]},
+                {
+                    "params": [p for name, p in named if ".lora_" in name],
+                    "lr": self.config.system.optimizer.lr * lora.lr_scale,
+                },
+            ]
+        optimizer, implementation = make_optimizer(parameters, self.config.system.optimizer)
         self.optimizer_implementation = implementation
         scheduler = CosineWithWarmupPBScheduler(optimizer, self.config.system.scheduler)
         return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
@@ -272,7 +281,9 @@ class TrainingSystem(LightningModule):
             motion.reference_flow = warped[0] - points
 
     @staticmethod
-    def _render_psnr_inputs(render_output, supervision) -> tuple[torch.Tensor, torch.Tensor] | None:
+    def _render_psnr_inputs(
+        render_output, supervision, frames: list[int] | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         if render_output is None or supervision is None or supervision.data.camera is None:
             return None
         labels = supervision.data.camera.labels
@@ -281,6 +292,11 @@ class TrainingSystem(LightningModule):
         rgb_ray_mask = (
             labels.get_mask_flags_all(RayFlags.RGB_LABEL) & labels.get_mask_flags_none(RayFlags.INVALID)
         ).squeeze(-1)
+        if frames is not None:  # only these supervision frames
+            rgb_ray_mask = rgb_ray_mask & torch.isin(
+                torch.arange(len(rgb_ray_mask), device=rgb_ray_mask.device),
+                torch.as_tensor(frames, device=rgb_ray_mask.device),
+            )[:, None, None]
         return render_output.rgb[rgb_ray_mask], labels.rgb[rgb_ray_mask]
 
     def _log_psnr(
@@ -318,12 +334,23 @@ class TrainingSystem(LightningModule):
                 self._prepare_sky_reference(pack, supervision)
             self._prepare_motion_reference(pack, context, tracks[index] if tracks is not None else None)
             render_output = None
+            inside = None  # supervision frames that count toward {mode}/psnr (None: all)
             if self.global_step >= self.config.system.enable_render_global_step:
                 if supervision is None:
                     raise RuntimeError("Render-stage training requires independently sampled supervision frames")
-                render_output = render_supervision(primitive, supervision)
+                outside = batch.meta[index].get("outside_frames", []) if batch.meta is not None else []
+                render_output = render_supervision(primitive, supervision, static_only_frames=set(outside))
+                if outside:  # cross-window supervision (PMTIndexDatasetConfig.outside_supervision)
+                    kept = invalidate_unobserved(render_output, supervision, context, outside)
+                    self.log(f"{mode}/outside_kept_frac", kept, on_step=True, sync_dist=False)
+                    with torch.no_grad():
+                        outside_inputs = self._render_psnr_inputs(render_output, supervision, outside)
+                        if outside_inputs is not None and len(outside_inputs[0]):
+                            mse = torch.mean((outside_inputs[0] - outside_inputs[1]) ** 2)
+                            self.log(f"{mode}/outside_psnr", -10 * torch.log10(mse), on_step=True, sync_dist=False)
+                    inside = [f for f in range(len(supervision.data.camera.meta)) if f not in set(outside)]
             with torch.no_grad():
-                psnr_inputs = self._render_psnr_inputs(render_output, supervision)
+                psnr_inputs = self._render_psnr_inputs(render_output, supervision, inside)
                 if psnr_inputs is not None:
                     predicted_rgb, ground_truth_rgb = psnr_inputs
                     predicted_rgbs.append(predicted_rgb)

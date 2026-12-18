@@ -217,6 +217,26 @@ class NCoreInstantNuRecDatasetConfig(BaseConfigSchema):
             raise ValueError("Either ncore_json_paths or ncore_json_list_path must be provided")
 
 
+class OutsideSupervisionConfig(BaseConfigSchema):
+    """Cross-window supervision: extra RGB-only frames from outside the context window (PMT index, training).
+
+    Per camera, ``frames_per_camera`` frames without depth (on OpenScene: the 10 Hz sweeps, ``--openscene-sweeps``
+    index) whose time is ``offset_min_us`` to ``offset_max_us`` before the window's first or after its last context
+    time; the side is drawn among the sides that have such frames, then a frame on it. They join the supervision batch
+    and render the static layer and sky only. Not supervised there (INVALID): the ego vehicle (the camera's majority
+    keyframe EGO mask), annotated boxes moving faster than 0.5 m/s or of an always-moving class (projected, dilated),
+    and pixels whose rendered point lies where no context frame saw it (``training/cross_window.py``).
+    """
+
+    frames_per_camera: int = Field(default=2, ge=1)
+    offset_min_us: int = Field(default=250_000, ge=0)
+    offset_max_us: int = Field(default=2_500_000, gt=0)
+
+    def model_post_init(self, context, /) -> None:
+        if self.offset_max_us <= self.offset_min_us:
+            raise ValueError("outside_supervision: offset_max_us must exceed offset_min_us")
+
+
 class PMTIndexDatasetConfig(BaseConfigSchema):
     """Non-NCore logs (AV2 / nuScenes / Waymo / OpenScene) from per-log index pickles written by
     ``tools/index_export/export_index.py`` (``data/index/``).
@@ -257,6 +277,11 @@ class PMTIndexDatasetConfig(BaseConfigSchema):
         "where later chunks see its spot empty.",
     )
     supervision_frame_batch: SupervisionFrameBatchConfig = Field(default_factory=SupervisionFrameBatchConfig)
+    outside_supervision: OutsideSupervisionConfig | None = Field(
+        default=None,
+        description="Off by default. Set (training, with supervision_frame_batch on): add RGB-only frames from "
+        "outside the context window to the supervision batch (OutsideSupervisionConfig).",
+    )
     frame_batch_sampler: AdaptiveSequentialFrameBatchSamplerConfig | None = Field(
         default=None,
         description="Off (training: one random n_frames_per_sample chain per sample, frame_gap_us apart). Set "

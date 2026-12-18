@@ -152,6 +152,14 @@ class PostProcessingConfig(BaseConfigSchema):
     optimization_start_global_step: int = Field(default=0, ge=0)
 
 
+class EncoderLoRAConfig(BaseConfigSchema):
+    rank: int = Field(default=16, ge=1)
+    alpha: float = Field(default=16.0, gt=0, description="LoRA update scale is alpha / rank")
+    lr_scale: float = Field(
+        default=1.0, gt=0, description="The LoRA factors train at system.optimizer.lr x lr_scale (own param group)"
+    )
+
+
 class KelvinModelConfig(BaseConfigSchema):
     """
     Configuration for the Kelvin model.
@@ -171,6 +179,22 @@ class KelvinModelConfig(BaseConfigSchema):
     sky: KelvinSkyCubemapDecoderConfig = Field(default_factory=KelvinSkyCubemapDecoderConfig)
     post_processing: PostProcessingConfig = Field(default_factory=PostProcessingConfig)
     freeze_encoder: bool = Field(default=False)
+    encoder_frozen_blocks: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Freeze the encoder stem (patch embedding, image position embedding, CLS token) and its first N ViT "
+            "blocks. 0 = off. The camera encoder and the later blocks stay trainable."
+        ),
+    )
+    encoder_lora: EncoderLoRAConfig | None = Field(
+        default=None,
+        description=(
+            "LoRA on qkv / proj / fc1 / fc2 of every encoder ViT block from encoder_frozen_blocks on; the base "
+            "weights of those blocks are frozen. Checkpoints store the merged weights (plus the LoRA factors), so "
+            "loaders that drop unknown keys still get the adapted model."
+        ),
+    )
     init_weights_paths: dict[str, str] = Field(
         default_factory=dict,
         description="Component paths or a full phase-one checkpoint used to initialize training.",

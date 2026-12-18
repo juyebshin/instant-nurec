@@ -29,6 +29,7 @@ from instant_nurec.config_schema.models import KelvinModelConfig, KelvinPointQue
 from instant_nurec.model.backbone.decoders import KelvinDPTDecoder
 from instant_nurec.model.backbone.encoders import KelvinDAv3Encoder
 from instant_nurec.model.backbone.sky import CubemapDecoderSky
+from instant_nurec.model.encoder_tuning import apply_encoder_tuning
 from instant_nurec.model.post_processing import PerCameraAffinePostProcessing
 from instant_nurec.model.supervision import SupervisionPack
 from instant_nurec.primitives.kelvin_primitive import KelvinInstantNuRecPrimitive
@@ -67,8 +68,12 @@ class KelvinInstantNuRec(nn.Module):
         self.scene_rescale = self.config.scene_rescale
         self.cuboids_dims_padding = torch.nn.Buffer(torch.tensor(self.config.track_padding_m, dtype=torch.float32))
         if config.freeze_encoder:
+            if config.encoder_frozen_blocks or config.encoder_lora is not None:
+                raise ValueError("freeze_encoder freezes the whole encoder; drop encoder_frozen_blocks / encoder_lora")
             for parameter in self.encoder.parameters():
                 parameter.requires_grad = False
+        elif config.encoder_frozen_blocks or config.encoder_lora is not None:
+            apply_encoder_tuning(self.encoder, config.encoder_frozen_blocks, config.encoder_lora)
 
     def prepare_context(
         self,

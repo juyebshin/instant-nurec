@@ -9,12 +9,22 @@ PseudoMapTrainer ``RoGS/scripts/inurec_finetune_index.py`` (untracked there), lo
     rig: {timestamps_us, T_ego_world}                     # ego pose at every image timestamp
     frames: {name: [{t_us, img, seg, depth}, ...]}        # every image; seg / depth or None
     semantic_lut: Mapillary Vistas v2 id -> 8-class Instant-NuRec head (tools/index_export/semantic_lut.py)
-    tracks: {id: {label, dims, timestamps_us, T_box_world}}   # OpenScene only: annotated 3D boxes
+    tracks: {id: {label, dims, timestamps_us, T_box_world}}   # annotated 3D boxes: OpenScene, or --tracks
 
 Labels: M2F Mapillary-v2 masks (RoGS label dirs; Waymo: ``Mask2Former/demo/inference_waymo.py``,
 predicted on the raw distorted images; ``seg`` is None where no mask exists) and LiDAR-aligned
 MoGe-3 depth made by DVGT's pipeline (AV2: 2 Hz keyframes of all 1000 logs; nuScenes: trainval keyframes; Waymo: 2 Hz
 frames of all 1000 segments).
+
+nuScenes ego poses have z = 0 throughout (the dataset dropped ego height, kept attitude). ``--nusc-pitch-z`` (off by
+default) writes the pitch-integrated z of ``pitch_z.py`` into every pose instead; ``PITCH_Z=1
+scripts/index/export_nusc.sh`` writes that tree to ``data/index/nusc_pitchz`` (2026-12-05). AV2, Waymo and OpenScene
+poses carry real z.
+
+``--tracks`` (off by default) also writes the annotated 3D boxes of nuScenes, AV2 and Waymo as ``tracks``, in the
+OpenScene format below (``tracks.py``; with ``--nusc-pitch-z`` the nuScenes boxes are lifted by the same z). AV2 logs
+of the official test split have no annotations and get ``tracks = {}``. ``scripts/index/export_geo_tracks.sh`` writes
+them to separate trees, ``data/index/geo/{av2,nusc_pitchz,waymo}_tracks`` (2026-12-05).
 
 Waymo (``waymo_ns``, DVGT's nerfstudio-layout conversion) has lens distortion, and the depth
 sits on its own undistorted, cropped and anisotropically resized grid. So a Waymo camera also
@@ -42,6 +52,7 @@ scripts are ``scripts/index/export_*.sh``; one log by hand, from the repo root:
         --scenes 10017090168044687777_6380_000_6400_000 --out-dir /tmp/index_test
 """
 import argparse
+import functools
 import json
 import os
 import os.path as osp
@@ -54,7 +65,9 @@ import numpy as np
 
 INUREC = osp.dirname(osp.dirname(osp.dirname(osp.abspath(__file__))))  # repo root; pickles store paths under it
 sys.path.insert(0, INUREC)
+from tools.index_export.pitch_z import patch_ego_poses, scene_pitch_z
 from tools.index_export.semantic_lut import semantic_lut  # noqa: E402
+from tools.index_export.tracks import tracks_av2, tracks_nusc, tracks_waymo
 
 DATA = f"{INUREC}/data"
 MOGE = f"{DATA}/moge3/align_depth"
@@ -102,6 +115,18 @@ def index_av2(log, split):
     ts = np.array(sorted(poses), dtype=np.int64)
     rig = dict(timestamps_us=ts // 1000, T_ego_world=np.stack([poses[t] for t in ts]).astype(np.float64))
     return cameras, frames, rig
+
+
+def av2_tracks(log, split):
+    """The log's annotated boxes as tracks; {} for a log without ``annotations.feather`` (AV2's test split)."""
+    from av2.utils.io import read_city_SE3_ego
+    from pyarrow import feather
+    if split == "auto":
+        split = next(s for s in ("train", "val", "test") if osp.isdir(f"{DATA}/av2/{s}/{log}"))
+    root = Path(f"{DATA}/av2/{split}/{log}")
+    if not (root / "annotations.feather").exists():
+        return {}
+    return tracks_av2(feather.read_table(root / "annotations.feather").to_pandas(), read_city_SE3_ego(root))
 
 
 def index_nusc(scene, nusc):
@@ -309,6 +334,11 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--openscene-sweeps", action="store_true",
                     help="OpenScene: also add nuPlan's 10 Hz in-between frames and ego poses (add_openscene_sweeps)")
+    ap.add_argument("--nusc-pitch-z", action="store_true",
+                    help="nuScenes: ego z from pitch integration (pitch_z.py) instead of the dataset's z = 0")
+    ap.add_argument("--tracks", action="store_true",
+                    help="nuScenes / AV2 / Waymo: also write the annotated boxes as tracks (tracks.py); OpenScene "
+                         "always writes them")
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
     nusc = None
@@ -325,10 +355,21 @@ def main():
             scene = scene.replace(":", "_")  # file / sequence name <log>_<first>-<last>
         elif args.dataset == "waymo":
             cameras, frames, rig = index_waymo(scene)
+            if args.tracks:
+                extra["tracks"] = tracks_waymo(json.loads(Path(f"{WAYMO}/{scene}/annotation.json").read_text())["frames"])
         elif args.dataset == "av2":
             cameras, frames, rig = index_av2(scene, args.split)
+            if args.tracks:
+                extra["tracks"] = av2_tracks(scene, args.split)
         else:
+            z_of_t = None
+            if args.nusc_pitch_z:
+                patch_ego_poses(nusc, [scene])
+                times, zs = scene_pitch_z(nusc, scene)
+                z_of_t = functools.partial(np.interp, xp=times, fp=zs)
             cameras, frames, rig = index_nusc(scene, nusc)
+            if args.tracks:
+                extra["tracks"] = tracks_nusc(nusc, scene, z_of_t)
         out = osp.join(args.out_dir, f"{scene}.pkl")
         with open(out, "wb") as f:
             pickle.dump(dict(sequence_id=f"{args.dataset}-{scene}", cameras=cameras, frames=frames, rig=rig,

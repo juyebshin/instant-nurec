@@ -7,13 +7,26 @@ pickle format and what the loader does with it are described in that module's do
 | File | What |
 |---|---|
 | `export_index.py` | one pickle per log / scene / OpenScene geo run: `--dataset {av2,nusc,waymo,openscene} --scenes ... --out-dir ...` |
+| `pitch_z.py` | nuScenes ego z from pitch integration (`export_index.py --nusc-pitch-z`, off by default): nuScenes ego poses have z = 0 everywhere; PMT's `compute_pitch_z` |
+| `tracks.py` | annotated 3D boxes of nuScenes / AV2 / Waymo as index `tracks` (`export_index.py --tracks`, off by default), in OpenScene's format; people and ridden cycles take the loader's always-dynamic names |
 | `semantic_lut.py` | Mapillary Vistas v2 id → `KelvinSemanticClass`, stored in every pickle as `semantic_lut` |
-| `../../scripts/index/export_{av2,nusc,geo,openscene}.sh` | batch export into `data/index/` (`INDEX_DIR`, `JOBS` override) |
+| `../../scripts/index/export_{av2,nusc,geo,geo_tracks,openscene}.sh` | batch export into `data/index/` (`INDEX_DIR`, `JOBS` override) |
 
-The index tree is `data/index/` (gitignored): `av2/{train,val,test}`, `nusc/{train,val}`,
-`geo/{av2,nusc,waymo,openscene}/{train,val}`. `geo/av2/train` and `geo/nusc/*` are relative symlinks into
-`av2/` and `nusc/`. Run order for a full rebuild: `export_av2.sh`, `export_nusc.sh`, then `export_geo.sh`;
+The index tree is `data/index/` (gitignored): `av2/{train,val,test}`, `nusc/{train,val}`, `nusc_pitchz/{train,val}`,
+`geo/{av2,nusc,nusc_pitchz,waymo,openscene}/{train,val}`. `geo/av2/train` and `geo/nusc{,_pitchz}/*` are relative
+symlinks into `av2/` and `nusc{,_pitchz}/`. `nusc_pitchz` (2026-12-05, `PITCH_Z=1 export_nusc.sh`) differs from `nusc`
+only in the ego z of `rig.T_ego_world` (and in the image path prefix, which a re-export writes as the resolved
+`workspace/world-x/instant-nurec`; the old `workspace/instant-nurec` is a symlink to it). Run order for a full rebuild: `export_av2.sh`, `export_nusc.sh`, then `export_geo.sh`;
 `export_openscene.sh` is independent.
+
+`geo/{av2,nusc_pitchz,waymo}_tracks/{train,val}` (2026-12-05, `export_geo_tracks.sh`, after `export_geo.sh` and
+`PITCH_Z=1 export_nusc.sh`): the same logs as `geo/{av2,nusc_pitchz,waymo}`, real files, each pickle equal to its
+source plus `tracks`. They are separate trees because tracks change training: with `outside_supervision` on, the
+loader masks moving boxes in the outside frames whenever a pickle has tracks, so the trees that existing configs read
+stay as they were. The box sources: nuScenes `sample_annotation` (2 Hz keyframes, lifted by the pitch-integrated z),
+AV2 `annotations.feather` (10 Hz; none on the 103 geo-train and 19 geo-val logs of the official test split, which get
+`tracks = {}`), Waymo `waymo_ns/<segment>/annotation.json` (10 Hz, from the raw labels by
+`tools/moge_labels/preprocess/waymo.py`).
 
 ## Environment
 

@@ -65,6 +65,7 @@ from instant_nurec.utils.batch import (
     InstantNuRecDataBatch,
 )
 from instant_nurec.utils.geometry import se3_matrix_inverse
+from instant_nurec.utils.misc import unpack_optional
 from instant_nurec.utils.types import FrameConversion, HalfClosedInterval, RayFlags, RigTrajectories
 
 logger = logging.getLogger(__name__)
@@ -136,6 +137,45 @@ def resample_depth_grid(depth: np.ndarray, depth_K: np.ndarray, K: np.ndarray, w
                           borderMode=cv2.BORDER_CONSTANT, borderValue=border_value)
 
 
+def interpolate_box(timestamps_us: np.ndarray, T_box_world: np.ndarray, t_us: int) -> tuple[np.ndarray, float] | None:
+    """Box pose at t_us between its annotations (translation linear, rotation of the nearer one) and its speed
+    (m/s) over that interval; None outside the annotated span."""
+    ts = np.asarray(timestamps_us)
+    if len(ts) == 0 or t_us < ts[0] or t_us > ts[-1]:
+        return None
+    if len(ts) == 1:
+        return np.array(T_box_world[0], np.float64), 0.0
+    k = int(np.clip(np.searchsorted(ts, t_us, side="right"), 1, len(ts) - 1))
+    a, b = T_box_world[k - 1], T_box_world[k]
+    dt = float(ts[k] - ts[k - 1])
+    alpha = (t_us - ts[k - 1]) / dt
+    T = np.array(a if alpha < 0.5 else b, np.float64)
+    T[:3, 3] = (1 - alpha) * a[:3, 3] + alpha * b[:3, 3]
+    return T, float(np.linalg.norm(b[:3, 3] - a[:3, 3]) / (dt / 1e6))
+
+
+def box_mask(T_box_cam: np.ndarray, dims: np.ndarray, K: np.ndarray, wh: tuple[int, int],
+             near_m: float = 0.1) -> np.ndarray:
+    """uint8 (h, w) mask of the box's projected convex hull (box centred, dims along its x / y / z), with the
+    edges clipped at the near plane."""
+    signs = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)], np.float64)
+    corners = (signs * np.asarray(dims, np.float64) / 2) @ T_box_cam[:3, :3].T + T_box_cam[:3, 3]
+    front = [c for c in corners if c[2] > near_m]
+    for i in range(8):  # edges: corners that differ in one sign
+        for j in range(i + 1, 8):
+            if (signs[i] != signs[j]).sum() == 1 and (corners[i][2] > near_m) != (corners[j][2] > near_m):
+                a, b = corners[i], corners[j]
+                front.append(a + (near_m - a[2]) / (b[2] - a[2]) * (b - a))
+    mask = np.zeros((wh[1], wh[0]), np.uint8)
+    if len(front) < 3:
+        return mask
+    pts = np.asarray(front) @ np.asarray(K, np.float64).T
+    uv = pts[:, :2] / pts[:, 2:3]
+    hull = cv2.convexHull(np.round(uv).astype(np.int32))
+    cv2.fillConvexPoly(mask, hull, 1)
+    return mask
+
+
 class PMTIndexDataset(BaseInstantNuRecIndexableDataset[InstantNuRecDataBatch]):
     def __init__(self, config: PMTIndexDatasetConfig, global_seed: int, retry_on_error: bool = False):
         self.config = config
@@ -148,7 +188,12 @@ class PMTIndexDataset(BaseInstantNuRecIndexableDataset[InstantNuRecDataBatch]):
             self._remap[old] = new
         if config.track_dynamic_any_chunk and (config.frame_batch_sampler is None or config.cuboid_tracks is None):
             raise ValueError("track_dynamic_any_chunk needs cuboid_tracks and the predict chunks (frame_batch_sampler)")
+        if config.outside_supervision is not None and (
+            config.frame_batch_sampler is not None or config.supervision_frame_batch.n_frames_per_camera == 0
+        ):
+            raise ValueError("outside_supervision is for training: needs supervision frames and no frame_batch_sampler")
         self._any_chunk_dynamic: dict[str, set[str]] = {}  # index path -> track ids DYNAMIC in any chunk
+        self._ego_masks: dict[tuple, np.ndarray] = {}  # (index path, camera, w, h) -> rig-fixed EGO mask
         self.indexes = []
         paths = [str(q) for p in config.index_paths
                  for q in (sorted(Path(p).glob("*.pkl")) if Path(p).is_dir() else [Path(p)])]
@@ -251,10 +296,77 @@ class PMTIndexDataset(BaseInstantNuRecIndexableDataset[InstantNuRecDataBatch]):
             out[cam] = [int(i) for i in idxs]
         return out
 
+    def _sample_outside(self, index, context: dict[str, list[int]], rng) -> dict[str, list[int]]:
+        """Frames without depth, offset_min_us..offset_max_us before / after the context window (OutsideSupervisionConfig)."""
+        cfg = unpack_optional(self.config.outside_supervision)
+        span = [index["frames"][c][i]["t_us"] for c, idxs in context.items() for i in idxs]
+        lo, hi = min(span), max(span)
+        out = {}
+        for cam in self.config.camera_ids:
+            sides = [[], []]
+            for i, f in enumerate(index["frames"][cam]):
+                if f["depth"] is not None:
+                    continue
+                if lo - cfg.offset_max_us <= f["t_us"] <= lo - cfg.offset_min_us:
+                    sides[0].append(i)
+                elif hi + cfg.offset_min_us <= f["t_us"] <= hi + cfg.offset_max_us:
+                    sides[1].append(i)
+            picked = []
+            for _ in range(cfg.frames_per_camera):
+                live = [s for s in sides if s]
+                if not live:
+                    break
+                side = live[int(rng.integers(len(live)))]
+                picked.append(side.pop(int(rng.integers(len(side)))))
+            out[cam] = sorted(picked)
+        return out
+
+    def _ego_mask(self, index, cam: str, subsampler: CameraSubsampler) -> np.ndarray:
+        """The ego vehicle in this camera, fixed on the rig: EGO in at least half of up to 8 keyframe masks."""
+        key = (index["_path"], cam, subsampler.frame_width, subsampler.frame_height)
+        if key not in self._ego_masks:
+            frames = [f for f in index["frames"][cam] if f["seg"] is not None]
+            frames = [frames[i] for i in np.unique(np.linspace(0, len(frames) - 1, min(8, len(frames))).astype(int))]
+            h, w = subsampler.frame_height, subsampler.frame_width
+            votes = np.zeros((h, w), np.int32)
+            for f in frames:
+                ego = (self._classes_full(index, cam, f) == int(C.EGO)).astype(np.uint8)
+                votes += subsampler.apply_frame_data(ego)
+            self._ego_masks[key] = votes * 2 >= max(len(frames), 1) if frames else np.zeros((h, w), bool)
+        return self._ego_masks[key]
+
+    def _mover_mask(self, index, cam: str, t_us: int, subsampler: CameraSubsampler) -> np.ndarray:
+        """Annotated boxes moving at t_us (> 0.5 m/s, or an always-moving class), projected and dilated by 4 px."""
+        meta = index["cameras"][cam]
+        K, wh = np.asarray(meta["K"], np.float64), tuple(meta["wh"])
+        T_cam_world = np.linalg.inv(self._pose(index, t_us) @ np.asarray(meta["T_cam_ego"], np.float64))
+        full = np.zeros((wh[1], wh[0]), np.uint8)
+        for track in index.get("tracks", {}).values():
+            box = interpolate_box(track["timestamps_us"], track["T_box_world"], t_us)
+            if box is None:
+                continue
+            T_box_world, speed = box
+            if speed <= 0.5 and track["label"] not in NCoreInstantNuRecDataset.UNCONDITIONALLY_DYNAMIC_LABELS:
+                continue
+            full |= box_mask(T_cam_world @ T_box_world, np.asarray(track["dims"], np.float64), K, wh)
+        mask = subsampler.apply_frame_data(full)
+        return cv2.dilate(mask, np.ones((9, 9), np.uint8)).astype(bool)
+
     # ------------------------------------------------------------------ loading
     def _pose(self, index, t_us: int) -> np.ndarray:
         ts = index["rig"]["timestamps_us"]
         return index["rig"]["T_ego_world"][int(np.abs(ts - t_us).argmin())]
+
+    def _classes_full(self, index, cam: str, frame: dict) -> np.ndarray:
+        """The frame's mask as remapped class ids on the camera's K / wh grid (IGNORE where unknown)."""
+        meta = index["cameras"][cam]
+        K, wh = np.asarray(meta["K"], np.float64), tuple(meta["wh"])
+        classes_full = self._remap[index["semantic_lut"]][cv2.imread(frame["seg"], cv2.IMREAD_UNCHANGED)]
+        if "seg_grid" in meta:  # masks predicted on another pinhole grid of the camera
+            return resample_depth_grid(classes_full, np.asarray(meta["seg_grid"]["K"], np.float64), K, wh, IGNORE)
+        if "distortion" in meta:  # masks predicted on the raw, distorted image
+            return undistort_image(classes_full, meta["distortion"], K, wh, cv2.INTER_NEAREST, IGNORE)
+        return classes_full
 
     def _load_labels(self, index, cam: str, frame: dict, subsampler: CameraSubsampler) -> CameraFrameLabels:
         h, w = subsampler.frame_height, subsampler.frame_width
@@ -269,12 +381,7 @@ class PMTIndexDataset(BaseInstantNuRecIndexableDataset[InstantNuRecDataBatch]):
         sky_full = None
         if self.config.semantic_segmentation:
             if frame["seg"] is not None:
-                classes_full = self._remap[index["semantic_lut"]][cv2.imread(frame["seg"], cv2.IMREAD_UNCHANGED)]
-                if "seg_grid" in meta:  # masks predicted on another pinhole grid of the camera
-                    classes_full = resample_depth_grid(classes_full, np.asarray(meta["seg_grid"]["K"], np.float64), K,
-                                                       wh, IGNORE)
-                elif "distortion" in meta:  # masks predicted on the raw, distorted image
-                    classes_full = undistort_image(classes_full, meta["distortion"], K, wh, cv2.INTER_NEAREST, IGNORE)
+                classes_full = self._classes_full(index, cam, frame)
                 sky_full = classes_full == int(C.SKY)
                 classes = torch.from_numpy(subsampler.apply_frame_data(classes_full))
                 flags |= int(RayFlags.VALID_SEMANTIC)
@@ -439,16 +546,31 @@ class PMTIndexDataset(BaseInstantNuRecIndexableDataset[InstantNuRecDataBatch]):
         context, context_rig = self._build(index, context_batch, T_world_ref, "context-", subsampler)
 
         supervision = supervision_rig = None
+        outside_frames: list[int] = []  # supervision frames from outside the context window
         sup_cfg = self.config.supervision_frame_batch
         if sup_cfg.n_frames_per_camera > 0:
             sup_subsampler = CameraSubsampler(
                 frame_width=sup_cfg.camera_subsampler.frame_width,
                 frame_height=sup_cfg.camera_subsampler.frame_height,
             )
-            supervision, supervision_rig = self._build(
-                index, self._sample_supervision(index, context_batch, rng), T_world_ref, "supervision-",
-                sup_subsampler,
-            )
+            sup_batch = self._sample_supervision(index, context_batch, rng)
+            outside = self._sample_outside(index, context_batch, rng) if self.config.outside_supervision else {}
+            if outside:
+                sup_batch = {cam: sorted(set(sup_batch[cam]) | set(outside[cam])) for cam in cams}
+            supervision, supervision_rig = self._build(index, sup_batch, T_world_ref, "supervision-", sup_subsampler)
+            if outside:  # positions in _build's order (camera by camera), and their unsupervised pixels
+                labels = unpack_optional(supervision.data.camera).labels
+                flags = unpack_optional(labels.flags)
+                pos = 0
+                for cam in cams:
+                    for i in sup_batch[cam]:
+                        if i in outside[cam]:
+                            outside_frames.append(pos)
+                            t_us = int(index["frames"][cam][i]["t_us"])
+                            skip = self._ego_mask(index, cam, sup_subsampler) | self._mover_mask(
+                                index, cam, t_us, sup_subsampler)
+                            flags[pos, torch.from_numpy(skip)] |= int(RayFlags.INVALID)
+                        pos += 1
         return InstantNuRecDataBatch(
             context=[context],
             supervision=[supervision] if supervision is not None else None,
@@ -458,7 +580,8 @@ class PMTIndexDataset(BaseInstantNuRecIndexableDataset[InstantNuRecDataBatch]):
                 [self._cuboid_tracks(index, context_batch, T_world_ref)] if self.config.cuboid_tracks is not None else None
             ),
             meta=[{"sequence_id": index["sequence_id"], "index_path": index["_path"],
-                   **({"world_origin": index["_world_origin"]} if "_world_origin" in index else {})}],
+                   **({"world_origin": index["_world_origin"]} if "_world_origin" in index else {}),
+                   **({"outside_frames": outside_frames} if self.config.outside_supervision else {})}],
         )
 
     def load_source_image(self, index_path: str, camera_id: str, t_us: int, source_resolution: bool = False

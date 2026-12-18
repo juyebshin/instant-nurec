@@ -21,6 +21,10 @@ link() {  # link <dataset> <split> <list>: symlink every listed pickle found und
 link av2 train $GEO/av2/train.txt
 link nusc train $GEO/nusc/train.txt
 link nusc val $GEO/nusc/val.txt
+if [ -d $INDEX_DIR/nusc_pitchz ]; then  # PITCH_Z=1 export_nusc.sh (2026-12-05)
+  link nusc_pitchz train $GEO/nusc/train.txt
+  link nusc_pitchz val $GEO/nusc/val.txt
+fi
 
 { sed 's/^/av2 val /' $GEO/av2/val.txt
   sed 's/^/waymo train /' $GEO/waymo/train.txt
@@ -32,5 +36,5 @@ link nusc val $GEO/nusc/val.txt
   mkdir -p '$OUT'/$0/$1 && tmp=$(mktemp -d '$OUT'/.tmp_XXXX) &&
   $EXPORT --dataset $0 --split auto --scenes $2 --out-dir $tmp &&
   mv $tmp/$2.pkl '$OUT'/$0/$1/$2.pkl || echo "FAILED $0 $1 $2"; rm -rf $tmp'
-for ds in av2 nusc waymo; do for split in train val; do echo $ds $split $(ls $OUT/$ds/$split | wc -l); done; done
+for ds in av2 nusc nusc_pitchz waymo; do for split in train val; do echo $ds $split $(ls $OUT/$ds/$split | wc -l); done; done
 echo ALL_DONE

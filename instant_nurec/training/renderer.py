@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 
 import torch
@@ -33,14 +34,14 @@ class RenderOutput:
     sky_rgb: torch.Tensor
 
 
-def _gather_gaussians(primitive: KelvinInstantNuRecPrimitive, timestamp_us: int):
+def _gather_gaussians(primitive: KelvinInstantNuRecPrimitive, timestamp_us: int, static_only: bool = False):
     static = primitive.static_layer
     positions = [static.positions]
     rotations = [static.rotations]
     scales = [static.scales]
     densities = [static.densities]
     rgbs = [static.rgb]
-    for dynamic in primitive.dynamic_layers:
+    for dynamic in [] if static_only else primitive.dynamic_layers:
         if len(dynamic) == 0:
             continue
         interpolated = dynamic.interpolate(timestamp_us)
@@ -98,8 +99,9 @@ def _render_supervision_frame(
     primitive: KelvinInstantNuRecPrimitive,
     supervision: DataAndRenderingBatch,
     frame_index: int,
+    static_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Render and postprocess one complete supervision frame."""
+    """Render and postprocess one complete supervision frame (static_only: no dynamic layers)."""
 
     rasterization = require_gsplat()
     rendering = unpack_optional(unpack_optional(supervision.rendering).camera)
@@ -115,7 +117,7 @@ def _render_supervision_frame(
     w2c_start = se3_matrix_inverse(c2w_start, unbatch=True)
     w2c_end = se3_matrix_inverse(c2w_end, unbatch=True)
     center_timestamp = int(rendering.timestamps_startend_us_cpu[frame_index].sum().item() // 2)
-    means, quats, scales, densities, colors = _gather_gaussians(primitive, center_timestamp)
+    means, quats, scales, densities, colors = _gather_gaussians(primitive, center_timestamp, static_only)
     rendered, alpha, _ = rasterization(
         means=means[None],
         quats=quats[None],
@@ -170,8 +172,10 @@ def _render_supervision_frame(
 def render_supervision(
     primitive: KelvinInstantNuRecPrimitive,
     supervision: DataAndRenderingBatch,
+    static_only_frames: Collection[int] = (),
 ) -> RenderOutput:
-    """Differentiably render all supervision frames with calibrated world rays."""
+    """Differentiably render all supervision frames with calibrated world rays (static_only_frames: static layer
+    and sky only)."""
 
     camera_data = unpack_optional(supervision.data.camera)
     outputs_rgb, outputs_opacity, outputs_distance, outputs_sky = [], [], [], []
@@ -181,6 +185,7 @@ def render_supervision(
             primitive,
             supervision,
             frame_index,
+            frame_index in static_only_frames,
             use_reentrant=False,
         )
         outputs_rgb.append(rgb)
