@@ -164,8 +164,6 @@ def make(config: "InstantNuRecConfig") -> GaussiansInstantNuRecSystem:
     if motion_source == "learned" and not include_dynamic:
         raise ValueError("Learned motion requires predict.include_dynamic=True")
     profile = pretrained.get_model_profile(config.release_profile)
-    if include_dynamic and profile.decoder_kind != "pixel-aligned":
-        raise ValueError("Dynamic inference requires a dense PA profile")
     checkpoint_path = getattr(predict_config, "checkpoint_path", None)
     if checkpoint_path is not None:
         if not os.path.exists(checkpoint_path):
@@ -173,9 +171,16 @@ def make(config: "InstantNuRecConfig") -> GaussiansInstantNuRecSystem:
         _preflight_validate_camera_ids(config)
         logger.info("Loading model weights from %s.", checkpoint_path)
         state_dict = _load_checkpoint_state_dict(checkpoint_path)
-        # rgb 3 + normal 3 + semantics: a fine-tune may carry the 8-class head
-        n_classes = state_dict["decoder.context_head.fusion_head.after_conv.2.bias"].shape[0] - 6
-        decoder = config.model.decoder.model_copy(update={"n_semantic_classes": n_classes})
+        decoder = config.model.decoder
+        if decoder.name == "dpt-decoder":  # the point-query decoder has neither field; strict loading checks it
+            # rgb 3 + normal 3 + semantics: a fine-tune may carry the 8-class head
+            n_classes = state_dict["decoder.context_head.fusion_head.after_conv.2.bias"].shape[0] - 6
+            # scale 3 + quaternion 4 + opacity 1: a presence-split fine-tune adds a selection row
+            gaussian_bias = state_dict.get("decoder.gaussians_head.fusion_head.after_conv.2.bias")
+            update = {"n_semantic_classes": n_classes}
+            if gaussian_bias is not None and gaussian_bias.shape[0] == 9:
+                update["presence_split"] = True
+            decoder = decoder.model_copy(update=update)
         static_core = KelvinStaticCore(config.model.model_copy(update={"decoder": decoder}))
         keys = set(static_core.state_dict())
         static_core.load_state_dict({k: v for k, v in state_dict.items() if k in keys}, strict=True)

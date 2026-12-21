@@ -62,6 +62,34 @@ class PrimitiveMergeConfig(BaseConfigSchema):
         description="Cap for the iterative voxel-size search. When exceeded, the latest voxelization is returned with a WARNING log.",
         gt=0,
     )
+    accumulate_dynamic: bool = Field(
+        default=False,
+        description="Off: the merged dynamic layer as reconstructed, each Gaussian shown around its own source frame "
+        "(released behaviour). On: every box instance's dynamic Gaussians from all frames are moved into each frame "
+        "of the reference camera within the instance's life, by its box poses (motion_source tracks) or by a rigid "
+        "motion integrated from its Gaussians' learned motion (learned; the boxes then only group the Gaussians); "
+        "see instant_nurec/predict/dynamic_accumulate.py. Needs include_dynamic and cuboid tracks in the batch.",
+    )
+    accumulate_voxel_size_m: float = Field(
+        default=0.05,
+        description="With accumulate_dynamic: edge (m) of the KL-optimal voxel merge of each instance's Gaussians in "
+        "its own frame before they are copied into every frame; 0 keeps them all.",
+        ge=0.0,
+    )
+    keep_parked_unmerged: bool = Field(
+        default=False,
+        description="Off: every static Gaussian goes through the voxel merge (released behaviour). On: the static "
+        "Gaussians inside a parked box (a cuboid track not DYNAMIC in any chunk, at any of its poses, its dims grown "
+        "by the model's cuboid padding) skip the merge and are kept at full resolution; target_n_gaussians then "
+        "applies to the rest. Needs cuboid tracks in the batch.",
+    )
+    recolor_static_layer: bool = Field(
+        default=False,
+        description="Off: the merged static layer keeps each chunk's colours as predicted, while the dynamic layers "
+        "and sky get the chunk's Y_i^-1 colour transform into the reference chunk's affine (released behaviour: the "
+        "ownership mask copies the static layer before the transform). On: each chunk's static Gaussians get the same "
+        "Y_i^-1, so the merged affine renders them as their own chunk's affine did.",
+    )
 
 
 class PredictConfig(BaseConfigSchema):
@@ -115,6 +143,16 @@ class PredictConfig(BaseConfigSchema):
         default=False,
         description="With render_video on PMT index logs: render on the index's own pinhole camera (K / wh, e.g. "
         "OpenScene's undistorted 1920x1080) instead of the model's cropped and resized input camera.",
+    )
+    proximity_render: bool = Field(
+        default=False,
+        description="With render_video: also render <seq>.proximity.mp4 (and proximity_images/ with "
+        "save_video_frames) from each chunk's nearest copies plus its own-last copies "
+        "(instant_nurec/predict/proximity_render.py): one extra pass per frame position per chunk, static layer and "
+        "sky only. With a presence-split head (KelvinDPTDecoderConfig.presence_split) each chunk's presence copies "
+        "stand in for its own-last copies, so there is no extra forward. Also writes <seq>.proximity.pt, the sidecar "
+        "behind tools/viewer.py's 'rgb (proximity)' mode. Off: no extra pass; every other output is the same "
+        "either way.",
     )
     source_video: bool = Field(
         default=False,

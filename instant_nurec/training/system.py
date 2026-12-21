@@ -20,9 +20,10 @@ from instant_nurec.datasets.tracks import CuboidTracks, TrackFlags
 from instant_nurec.model.kelvin import KelvinInstantNuRec
 from instant_nurec.model.blocks.dav3 import convert_dav3_state_dict
 from instant_nurec.primitives.kelvin_primitive import KelvinSemanticClass
-from instant_nurec.training.cross_window import invalidate_unobserved
+from instant_nurec.training.cross_window import invalidate_unobserved, outside_reprojection_loss
 from instant_nurec.training.losses import LossReturn, TrainingLosses
 from instant_nurec.training.optim import CosineWithWarmupPBScheduler, make_optimizer
+from instant_nurec.training.local_render import local_render_loss
 from instant_nurec.training.renderer import render_supervision
 from instant_nurec.utils.batch import InstantNuRecDataBatch
 from instant_nurec.utils.cubemap import unproject_to_sky_cubemap
@@ -145,7 +146,8 @@ class TrainingSystem(LightningModule):
         )
         context_init = [0.0] * 3 + [0.0, -1.0, 0.0] + [math.nan] * self.model.decoder.n_semantic_classes
         self.model.decoder.context_head.zero_init(context_init)
-        self.model.decoder.gaussians_head.zero_init([math.nan] * 8)
+        # presence split: the selection row starts at zero, so the composite opacity is the presence
+        self.model.decoder.gaussians_head.zero_init([math.nan] * 8 + [0.0] * int(self.model.decoder.presence_split))
         current_decoder_state = self.model.decoder.state_dict()
         current_decoder_state.update(decoder_state)
         self.model.decoder.load_state_dict(current_decoder_state, strict=True)
@@ -179,6 +181,22 @@ class TrainingSystem(LightningModule):
         state_dict[f"{self._SEMANTIC_OUT}.bias"] = torch.cat(rows_b)
         logger.info("Widened the semantic head from %d to %d classes.", n_old, n_new)
 
+    _GAUSSIAN_OUT = "decoder.gaussians_head.fusion_head.after_conv.2"
+
+    def _widen_gaussians_head(self, state_dict: dict[str, torch.Tensor]) -> None:
+        """Add the presence split's selection row (zero weight and bias) to a released 8-row Gaussian head in
+        place, so the composite opacity starts equal to the released opacity (``opacity_and_presence``)."""
+        if not self.model.decoder.presence_split:
+            return
+        weight, bias = state_dict[f"{self._GAUSSIAN_OUT}.weight"], state_dict[f"{self._GAUSSIAN_OUT}.bias"]
+        if weight.shape[0] == 9:
+            return
+        if weight.shape[0] != 8:
+            raise ValueError(f"Cannot add a selection row to a {weight.shape[0]}-row Gaussian head")
+        state_dict[f"{self._GAUSSIAN_OUT}.weight"] = torch.cat([weight, torch.zeros_like(weight[:1])])
+        state_dict[f"{self._GAUSSIAN_OUT}.bias"] = torch.cat([bias, torch.zeros_like(bias[:1])])
+        logger.info("Added the presence split's zero selection row to the Gaussian head.")
+
     def initialize_weights(self) -> None:
         paths = self.config.model.init_weights_paths
         if not paths:
@@ -193,6 +211,7 @@ class TrainingSystem(LightningModule):
             keep_heads = self.config.model.init_full_keep_heads
             if keep_heads:
                 self._widen_semantic_head(state_dict)
+                self._widen_gaussians_head(state_dict)
             else:
                 # The reference recipe reinitializes the dense Gaussian head for full-model
                 # and current-format TokenGS initialization, in either phase.
@@ -335,11 +354,30 @@ class TrainingSystem(LightningModule):
             self._prepare_motion_reference(pack, context, tracks[index] if tracks is not None else None)
             render_output = None
             inside = None  # supervision frames that count toward {mode}/psnr (None: all)
+            extra: dict[str, torch.Tensor] = {}
+            loss_config = self.loss.config
             if self.global_step >= self.config.system.enable_render_global_step:
                 if supervision is None:
                     raise RuntimeError("Render-stage training requires independently sampled supervision frames")
                 outside = batch.meta[index].get("outside_frames", []) if batch.meta is not None else []
                 render_output = render_supervision(primitive, supervision, static_only_frames=set(outside))
+                if loss_config.outside_reprojection > 0:
+                    # before invalidate_unobserved, whose INVALID flags would hide the floaters this loss is for
+                    value, fractions = (None, {}) if not outside else outside_reprojection_loss(
+                        render_output, supervision, context, outside,
+                        pixels=loss_config.outside_reprojection_pixels,
+                        rel_tol=loss_config.outside_reprojection_rel_tol,
+                        abs_tol_m=loss_config.outside_reprojection_abs_tol_m,
+                        distance_min_m=loss_config.distance_min_m,
+                        max_distance_m=loss_config.render_distance_max_m,
+                        min_opacity=loss_config.outside_reprojection_min_opacity,
+                    )
+                    for name, fraction in fractions.items():
+                        self.log(f"{mode}/outside_reproj_{name}_frac", fraction, on_step=True, sync_dist=False)
+                    if value is not None:
+                        extra["outside_reprojection"] = value
+                    else:
+                        skipped.append("outside_reprojection")
                 if outside:  # cross-window supervision (PMTIndexDatasetConfig.outside_supervision)
                     kept = invalidate_unobserved(render_output, supervision, context, outside)
                     self.log(f"{mode}/outside_kept_frac", kept, on_step=True, sync_dist=False)
@@ -349,13 +387,25 @@ class TrainingSystem(LightningModule):
                             mse = torch.mean((outside_inputs[0] - outside_inputs[1]) ** 2)
                             self.log(f"{mode}/outside_psnr", -10 * torch.log10(mse), on_step=True, sync_dist=False)
                     inside = [f for f in range(len(supervision.data.camera.meta)) if f not in set(outside)]
+                if loss_config.render_local > 0:  # presence-split head only (TrainingConfig validates)
+                    generator = torch.Generator().manual_seed(int(self.global_step) * 1009 + index)
+                    value = local_render_loss(
+                        primitive, supervision, render_output, self.loss,
+                        frames=inside if inside is not None else range(len(supervision.data.camera.meta)),
+                        n_frames=loss_config.render_local_frames, band_m=loss_config.render_local_band_m,
+                        generator=generator,
+                    )
+                    if value is not None:
+                        extra["render_local"] = value
+                    else:
+                        skipped.append("render_local")
             with torch.no_grad():
                 psnr_inputs = self._render_psnr_inputs(render_output, supervision, inside)
                 if psnr_inputs is not None:
                     predicted_rgb, ground_truth_rgb = psnr_inputs
                     predicted_rgbs.append(predicted_rgb)
                     ground_truth_rgbs.append(ground_truth_rgb)
-            result = self.loss(pack, context, render_output, supervision)
+            result = self.loss(pack, context, render_output, supervision, extra_values=extra)
             per_item.append(result.total_value)
             skipped.extend(result.skipped)
             for name, value in result.values.items():

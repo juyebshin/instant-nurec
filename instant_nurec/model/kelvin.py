@@ -26,7 +26,7 @@ from einops import rearrange
 
 from instant_nurec.datasets.tracks import CuboidTracks
 from instant_nurec.config_schema.models import KelvinModelConfig, KelvinPointQueryCADecoderConfig
-from instant_nurec.model.backbone.decoders import KelvinDPTDecoder
+from instant_nurec.model.backbone.decoders import KelvinDPTDecoder, KelvinPointQueryCADecoder
 from instant_nurec.model.backbone.encoders import KelvinDAv3Encoder
 from instant_nurec.model.backbone.sky import CubemapDecoderSky
 from instant_nurec.model.encoder_tuning import apply_encoder_tuning
@@ -51,14 +51,13 @@ class KelvinInstantNuRec(nn.Module):
 
     def __init__(self, config: KelvinModelConfig):
         super().__init__()
-        if isinstance(config.decoder, KelvinPointQueryCADecoderConfig):
-            raise TypeError(
-                "KelvinInstantNuRec full-model composition only supports the dense DPT decoder; "
-                "use KelvinStaticCore for point-query inference"
-            )
         self.config = config
         self.encoder = KelvinDAv3Encoder(config.encoder, config)
-        self.decoder = KelvinDPTDecoder(config.decoder, config)
+        self.decoder = (
+            KelvinPointQueryCADecoder(config.decoder, config)
+            if isinstance(config.decoder, KelvinPointQueryCADecoderConfig)
+            else KelvinDPTDecoder(config.decoder, config)
+        )
         self.sky = CubemapDecoderSky(config.sky, config)
         self.post_processing = (
             PerCameraAffinePostProcessing(embed_dim=config.encoder.embed_dim, init_token_scale=0.02)

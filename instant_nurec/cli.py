@@ -56,7 +56,8 @@ def make_parser() -> argparse.ArgumentParser:
             "Released model profile. pa-front uses one 784x448 camera with 18 frames; "
             "pa-multiview uses three 504x280 cameras with 18 frames each by default; "
             "pq-front uses the selective point-query decoder with 18 front-camera "
-            "frames. "
+            "frames; pq-multiview (this branch) runs the pq-front weights on 1, 3 or 5 "
+            "784x448 cameras with 18 frames each. "
             f"Default: {DEFAULT_MODEL_VARIANT}."
         ),
     )
@@ -128,7 +129,7 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--include-dynamic",
         action="store_true",
-        help="Retain dynamic Gaussians and write .dynamic.npz motion keyframes (PA profiles only).",
+        help="Retain dynamic Gaussians and write .dynamic.npz motion keyframes.",
     )
     parser.add_argument(
         "--motion-source",
@@ -183,7 +184,7 @@ def make_parser() -> argparse.ArgumentParser:
             "Override a profile's ncorev4 context camera. Repeat the flag to "
             "provide multiple cameras in canonical order. The selected profile "
             "validates its camera contract. pq-front is fixed to "
-            "camera_front_wide_120fov. If omitted, the profile's default camera "
+            "camera_front_wide_120fov; pq-multiview takes 1, 3 or 5. If omitted, the profile's default camera "
             "set is used."
         ),
     )
@@ -194,6 +195,41 @@ def make_parser() -> argparse.ArgumentParser:
         help=(
             "NCore cuboid-track label source used for dynamic-object matching. "
             "Default: AUTOLABEL."
+        ),
+    )
+    parser.add_argument(
+        "--accumulate-dynamic",
+        action="store_true",
+        help=(
+            "With --merge and --include-dynamic: every box instance's dynamic Gaussians from all frames are moved into "
+            "each frame of the first context camera within the instance's life, by its box poses (--motion-source "
+            "tracks) or by a rigid motion integrated from its Gaussians' learned motion (--motion-source learned; the "
+            "boxes then only group the Gaussians). Needs cuboid tracks (an --index-path log with boxes)."
+        ),
+    )
+    parser.add_argument(
+        "--accumulate-voxel-m",
+        type=float,
+        default=0.05,
+        help="With --accumulate-dynamic: voxel edge (m) of each instance's merge in its own frame (default 0.05; "
+        "0 keeps every Gaussian).",
+    )
+    parser.add_argument(
+        "--keep-parked-unmerged",
+        action="store_true",
+        help=(
+            "With --merge: the static Gaussians inside parked boxes (cuboid tracks not DYNAMIC in any chunk, grown by "
+            "the model's cuboid padding) skip the voxel merge and stay at full resolution; --n-gaussians then applies "
+            "to the rest. Needs cuboid tracks (an --index-path log with boxes)."
+        ),
+    )
+    parser.add_argument(
+        "--recolor-static",
+        action="store_true",
+        help=(
+            "With --merge: map each chunk's static Gaussian colours into the reference chunk's colour space with the "
+            "same per-chunk affine (Y_i^-1) the merge already applies to the dynamic layers and the sky. Off by "
+            "default (released behaviour: static colours stay as each chunk predicted them)."
         ),
     )
     parser.add_argument(
@@ -261,6 +297,13 @@ def make_parser() -> argparse.ArgumentParser:
         "its crop and resize), instead of the model's input size.",
     )
     parser.add_argument(
+        "--proximity-render",
+        action="store_true",
+        help="With --render-video, also render <seq>.proximity.mp4 (and proximity_images/ with --save-video-frames): "
+        "each frame drawn from the copies made nearest its camera, plus every chunk's own-last copies (one extra "
+        "model pass per frame position per chunk). Static layer and sky only. The other outputs do not change.",
+    )
+    parser.add_argument(
         "--source-video",
         action="store_true",
         help="With --render-video and --index-path, also write the camera's source images as <seq>.source.mp4 "
@@ -281,8 +324,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=getattr(logging, args.log_level.upper()))
 
-    if args.include_dynamic and args.model == "pq-front":
-        parser.error("--include-dynamic currently requires pa-front or pa-multiview")
     if args.motion_source == "learned" and not args.include_dynamic:
         parser.error("--motion-source learned requires --include-dynamic")
 
@@ -290,6 +331,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--video-source-resolution requires --render-video and --index-path")
     if args.source_video and not (args.render_video and args.index_path is not None):
         parser.error("--source-video requires --render-video and --index-path")
+    if args.proximity_render and not args.render_video:
+        parser.error("--proximity-render requires --render-video")
     if args.save_video_frames and not args.render_video:
         parser.error("--save-video-frames requires --render-video")
     if args.save_video_opacity and not args.render_video:
@@ -298,6 +341,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--own-camera-id requires --merge")
     if args.render_video and not args.merge:
         parser.error("--render-video requires --merge so one complete scene is rendered")
+    if args.accumulate_dynamic and not (args.merge and args.include_dynamic):
+        parser.error("--accumulate-dynamic requires --merge and --include-dynamic")
+    if args.accumulate_voxel_m < 0:
+        parser.error("--accumulate-voxel-m must not be negative")
+    if args.keep_parked_unmerged and not args.merge:
+        parser.error("--keep-parked-unmerged requires --merge")
+    if args.recolor_static and not args.merge:
+        parser.error("--recolor-static requires --merge")
     if args.max_chunks <= 0:
         parser.error("--max-chunks must be greater than zero")
     if args.chunk_overlap_frames < 0:
@@ -407,10 +458,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 enable_voxelization=args.merge,
                 target_n_gaussians=args.n_gaussians,
                 own_camera_ids=args.own_camera_ids,
+                accumulate_dynamic=args.accumulate_dynamic,
+                accumulate_voxel_size_m=args.accumulate_voxel_m,
+                keep_parked_unmerged=args.keep_parked_unmerged,
+                recolor_static_layer=args.recolor_static,
             ),
             render_preview=args.render_preview,
             render_video=args.render_video,
             save_video_frames=args.save_video_frames,
+            proximity_render=args.proximity_render,
             save_video_opacity=args.save_video_opacity,
             checkpoint_path=str(args.checkpoint) if args.checkpoint is not None else None,
         ),
@@ -431,12 +487,14 @@ def _main_index(args: argparse.Namespace, parser: argparse.ArgumentParser, profi
         PMTIndexDatasetConfig,
     )
     from instant_nurec.config_schema.instantnurec import GaussiansInstantNuRecSystemConfig, InstantNuRecConfig
-    from instant_nurec.config_schema.models import KelvinDPTDecoderConfig, KelvinModelConfig
+    from instant_nurec.config_schema.models import (
+        KelvinDPTDecoderConfig,
+        KelvinModelConfig,
+        KelvinPointQueryCADecoderConfig,
+    )
     from instant_nurec.config_schema.predict import PredictConfig, PrimitiveMergeConfig
     from instant_nurec.predict.run import run_predict
 
-    if profile.decoder_kind != "pixel-aligned":
-        parser.error("--index-path requires a pixel-aligned profile (pa-front or pa-multiview)")
     index_paths: list[Path] = []
     for path in args.index_path:
         found = sorted(path.glob("*.pkl")) if path.is_dir() else [path]
@@ -448,7 +506,16 @@ def _main_index(args: argparse.Namespace, parser: argparse.ArgumentParser, profi
     with open(index_paths[0], "rb") as f:
         first = pickle.load(f)
     camera_ids = list(args.camera_ids or first["cameras"])
-    tracks = "tracks" in first and args.motion_source != "learned"  # reconstruct() ignores tracks for learned motion
+    for flag, on in (
+        ("--accumulate-dynamic", args.accumulate_dynamic), ("--keep-parked-unmerged", args.keep_parked_unmerged)
+    ):
+        if on and "tracks" not in first:
+            parser.error(f"{flag} needs boxes: {index_paths[0]} has no 'tracks'")
+    # reconstruct() ignores tracks for learned motion; --accumulate-dynamic still groups the Gaussians by box and
+    # --keep-parked-unmerged reads the parked ones
+    tracks = "tracks" in first and (
+        args.motion_source != "learned" or args.accumulate_dynamic or args.keep_parked_unmerged
+    )
     n_frames = args.n_frames or profile.n_frames_per_sample
     if args.chunk_overlap_frames >= n_frames:
         parser.error(f"--chunk-overlap-frames must be below the {n_frames} frames per chunk")
@@ -462,7 +529,11 @@ def _main_index(args: argparse.Namespace, parser: argparse.ArgumentParser, profi
         # one batch = every chunk of one log, so --merge always merges a whole log
         system=GaussiansInstantNuRecSystemConfig(predict_batch_size=args.max_chunks),
         model=KelvinModelConfig(
-            decoder=KelvinDPTDecoderConfig(motion_depth=profile.motion_depth),
+            decoder=(
+                KelvinPointQueryCADecoderConfig(motion_depth=profile.motion_depth)
+                if profile.decoder_kind == "point-query"
+                else KelvinDPTDecoderConfig(motion_depth=profile.motion_depth)
+            ),
             track_padding_m=args.cuboid_padding,
         ),
         dataset=InstantNuRecSplitsConfig(
@@ -475,7 +546,8 @@ def _main_index(args: argparse.Namespace, parser: argparse.ArgumentParser, profi
                 depth=False,
                 semantic_segmentation=False,
                 cuboid_tracks=NCoreInstantNuRecCuboidTracksParamsConfig() if tracks else None,
-                track_dynamic_any_chunk=tracks,  # a box that moves in any chunk is dynamic in all
+                # a box that moves in any chunk is dynamic in all (track motion only)
+                track_dynamic_any_chunk=tracks and args.motion_source != "learned",
                 frame_batch_sampler=AdaptiveSequentialFrameBatchSamplerConfig(
                     n_frames_per_sample=n_frames,
                     n_samples_per_sequence=args.max_chunks,
@@ -492,10 +564,15 @@ def _main_index(args: argparse.Namespace, parser: argparse.ArgumentParser, profi
                 enable_voxelization=args.merge,
                 target_n_gaussians=args.n_gaussians,
                 own_camera_ids=args.own_camera_ids,
+                accumulate_dynamic=args.accumulate_dynamic,
+                accumulate_voxel_size_m=args.accumulate_voxel_m,
+                keep_parked_unmerged=args.keep_parked_unmerged,
+                recolor_static_layer=args.recolor_static,
             ),
             render_preview=args.render_preview,
             render_video=args.render_video,
             save_video_frames=args.save_video_frames,
+            proximity_render=args.proximity_render,
             save_video_opacity=args.save_video_opacity,
             video_source_resolution=args.video_source_resolution,
             source_video=args.source_video,

@@ -86,6 +86,27 @@ class KelvinPointQueryDecoderReturn:
     source_indices: torch.Tensor
 
 
+def _at_source(x: torch.Tensor, source: torch.Tensor | None) -> torch.Tensor:
+    """Per-pixel rows (V*H*W, ...) -> per-Gaussian rows; identity for the dense head (one Gaussian per pixel)."""
+    return x if source is None else x[source]
+
+
+@dataclass(kw_only=True, slots=True)
+class _FlatGaussians:
+    """One batch item's activated Gaussians, flattened to (N, C). ``source_indices`` (N,) maps each Gaussian to its
+    context pixel in (V H W) order; None means one Gaussian per pixel in that order (the dense head)."""
+
+    xyz: torch.Tensor
+    rotation: torch.Tensor
+    scale: torch.Tensor
+    opacity: torch.Tensor
+    rgb: torch.Tensor
+    semantic_class: torch.Tensor
+    normals: torch.Tensor
+    presence: torch.Tensor | None = None
+    source_indices: torch.Tensor | None = None
+
+
 class KelvinDPTDecoder(nn.Module):
     """
     DPT Head (compared to corresponding encoder this is ~5-10% of parameters & FLOPS)
@@ -277,8 +298,10 @@ class KelvinDPTDecoder(nn.Module):
         # Time-conditioned motion-offset head.
         self.context_motion_head = self.TimeModulatedMotionHead(config, model_config)
 
-        # GS-training heads: predict (scale[3], world-quaternion[4], opacity[1]).
-        gs_output_dim = 3 + 4 + 1
+        # GS-training heads: predict (scale[3], world-quaternion[4], opacity[1]), plus a selection logit[1] with
+        # presence_split (GaussianActivations.opacity_and_presence).
+        self.presence_split = config.presence_split
+        gs_output_dim = 3 + 4 + 1 + int(self.presence_split)
         self.gaussians_head = DPTFullHead(
             input_dim=embed_dim,
             reassemble_hidden_dims=tuple(config.dpt_reassemble_hidden_dims),
@@ -418,51 +441,29 @@ class KelvinDPTDecoder(nn.Module):
             context_next_flow = torch.stack(context_next_flow_list, dim=0)
             context_dynamic_mask = torch.stack(context_dynamic_mask_list, dim=0)
 
-        # Forward and activate gaussian parameters
-        gs_params_tensor = self.gaussians_head(
+        gaussians = self._decode_gaussians(
+            encoded_latent,
             img_feats,
-            output_shape=(H, W),
-            fusion_features=None,
-            chunk_size=self.config.dpt_chunk_size,
-        )
-        gs_params_tensor = rearrange(gs_params_tensor, "(B V) C H W -> B V H W C", B=B, V=V)
-        gs_scale, gs_world_quaternion, gs_opacity = gs_params_tensor.split([3, 4, 1], dim=-1)
-        gs_distance = torch.stack([pred_depth[bidx] / renderings[bidx].distance_to_depth_scale for bidx in range(B)])
-
-        gs_scale = self.gaussian_activations.scale(gs_scale, scene_rescale=scene_rescale)
-        gs_valid_mask = KelvinSemanticClass.opacity_mask_from_semantic_probs(
-            torch.softmax(context_semantic_logits, dim=-1)
-        )  # (B, V, H, W, 1)
-        gs_opacity = self.gaussian_activations.opacity(gs_opacity) * (gs_valid_mask > 0.5).float().detach()
-        gs_world_quaternion = self.gaussian_activations.rotation(gs_world_quaternion)
-        gs_xyz = torch.stack(
-            [renderings[bidx].rays[..., :3] + renderings[bidx].rays[..., 3:] * gs_distance[bidx] for bidx in range(B)]
-        )
-
-        gs_params = GaussianParams(
-            rgb=context_rgb,
-            scale=gs_scale,
-            rotation=gs_world_quaternion,
-            opacity=gs_opacity,
-            xyz=gs_xyz,
+            renderings,
+            pred_depth=pred_depth,
+            context_rgb=context_rgb,
+            context_world_normal=context_world_normal,
+            context_semantic_logits=context_semantic_logits,
+            scene_rescale=scene_rescale,
         )
 
         # Build up the primitive
         return_values: list[KelvinDecoderReturn] = []
         for bidx in range(B):
-            gs_bidx = gs_params[bidx].flatten()
-            world_points = unpack_optional(gs_bidx.xyz)
-            prev_world_points = world_points + context_prev_flow[bidx].reshape(-1, 3)
-            next_world_points = world_points + context_next_flow[bidx].reshape(-1, 3)
+            gs_bidx = gaussians[bidx]
+            source = gs_bidx.source_indices
+            world_points = gs_bidx.xyz
+            prev_world_points = world_points + _at_source(context_prev_flow[bidx].reshape(-1, 3), source)
+            next_world_points = world_points + _at_source(context_next_flow[bidx].reshape(-1, 3), source)
 
-            dynamic_mask = context_dynamic_mask[bidx].reshape(-1)
+            dynamic_mask = _at_source(context_dynamic_mask[bidx].reshape(-1), source)
             static_mask = torch.where(~dynamic_mask)[0]
             dynamic_mask = torch.where(dynamic_mask)[0]
-
-            # Derive per-gaussian semantic class from logits (argmax) for the static layer
-            sem_class = torch.argmax(context_semantic_logits[bidx], dim=-1).reshape(-1)  # (V*H*W,)
-            semantic_class_static = sem_class[static_mask].unsqueeze(-1).to(torch.uint8)  # (n_static, 1)
-            normals_static = context_world_normal[bidx].reshape(-1, 3)[static_mask]  # (n_static, 3)
 
             static_layer = KelvinStaticLayer(
                 positions=world_points[static_mask],
@@ -470,8 +471,14 @@ class KelvinDPTDecoder(nn.Module):
                 scales=gs_bidx.scale[static_mask],
                 densities=gs_bidx.opacity[static_mask],
                 rgb=gs_bidx.rgb[static_mask],
-                semantic_class=semantic_class_static,
-                normals=normals_static,
+                semantic_class=gs_bidx.semantic_class[static_mask].unsqueeze(-1).to(torch.uint8),  # (n_static, 1)
+                normals=gs_bidx.normals[static_mask],  # (n_static, 3)
+                # presence split: the per-view render loss (training/local_render.py) needs both
+                presence=gs_bidx.presence[static_mask] if gs_bidx.presence is not None else None,
+                source_origins=(
+                    _at_source(renderings[bidx].rays[..., :3].reshape(-1, 3), source)[static_mask].float()
+                    if gs_bidx.presence is not None else None
+                ),
             )
 
             dynamic_layer = KelvinDynamicLayer(
@@ -485,9 +492,9 @@ class KelvinDPTDecoder(nn.Module):
                 ),
                 keyframe_timestamps_us=torch.stack(
                     [
-                        prev_target_timestamps_us[bidx].reshape(-1)[dynamic_mask],
-                        source_timestamps_us[bidx].reshape(-1)[dynamic_mask],
-                        next_target_timestamps_us[bidx].reshape(-1)[dynamic_mask],
+                        _at_source(prev_target_timestamps_us[bidx].reshape(-1), source)[dynamic_mask],
+                        _at_source(source_timestamps_us[bidx].reshape(-1), source)[dynamic_mask],
+                        _at_source(next_target_timestamps_us[bidx].reshape(-1), source)[dynamic_mask],
                     ],
                     dim=1,
                 ),
@@ -526,6 +533,71 @@ class KelvinDPTDecoder(nn.Module):
 
         return return_values
 
+    def _decode_gaussians(
+        self,
+        encoded_latent: KelvinMultiscaleFeaturesLatent,
+        img_feats: list[torch.Tensor],
+        renderings: list,
+        *,
+        pred_depth: torch.Tensor,
+        context_rgb: torch.Tensor,
+        context_world_normal: torch.Tensor,
+        context_semantic_logits: torch.Tensor,
+        scene_rescale: float,
+    ) -> list[_FlatGaussians]:
+        """Dense Gaussian head: one Gaussian per context pixel. Context tensors are (B, V, H, W, C)."""
+        B, V, H, W, _ = context_rgb.shape
+        # Forward and activate gaussian parameters
+        gs_params_tensor = self.gaussians_head(
+            img_feats,
+            output_shape=(H, W),
+            fusion_features=None,
+            chunk_size=self.config.dpt_chunk_size,
+        )
+        gs_params_tensor = rearrange(gs_params_tensor, "(B V) C H W -> B V H W C", B=B, V=V)
+        gs_scale, gs_world_quaternion, gs_opacity = gs_params_tensor.split([3, 4, gs_params_tensor.shape[-1] - 7], -1)
+        gs_distance = torch.stack([pred_depth[bidx] / renderings[bidx].distance_to_depth_scale for bidx in range(B)])
+
+        gs_scale = self.gaussian_activations.scale(gs_scale, scene_rescale=scene_rescale)
+        gs_valid_mask = KelvinSemanticClass.opacity_mask_from_semantic_probs(
+            torch.softmax(context_semantic_logits, dim=-1)
+        )  # (B, V, H, W, 1)
+        gs_valid = (gs_valid_mask > 0.5).float().detach()
+        gs_opacity, gs_presence = self.gaussian_activations.opacity_and_presence(gs_opacity)
+        gs_opacity = gs_opacity * gs_valid
+        gs_presence = gs_presence * gs_valid if gs_presence is not None else None
+        gs_world_quaternion = self.gaussian_activations.rotation(gs_world_quaternion)
+        gs_xyz = torch.stack(
+            [renderings[bidx].rays[..., :3] + renderings[bidx].rays[..., 3:] * gs_distance[bidx] for bidx in range(B)]
+        )
+
+        gs_params = GaussianParams(
+            rgb=context_rgb,
+            scale=gs_scale,
+            rotation=gs_world_quaternion,
+            opacity=gs_opacity,
+            xyz=gs_xyz,
+        )
+        # Derive per-gaussian semantic class from logits (argmax) for the static layer
+        sem_class = torch.argmax(context_semantic_logits, dim=-1)  # (B, V, H, W)
+
+        flat: list[_FlatGaussians] = []
+        for bidx in range(B):
+            gs_bidx = gs_params[bidx].flatten()
+            flat.append(
+                _FlatGaussians(
+                    xyz=unpack_optional(gs_bidx.xyz),
+                    rotation=unpack_optional(gs_bidx.rotation),
+                    scale=unpack_optional(gs_bidx.scale),
+                    opacity=unpack_optional(gs_bidx.opacity),
+                    rgb=unpack_optional(gs_bidx.rgb),
+                    semantic_class=sem_class[bidx].reshape(-1),  # (V*H*W,)
+                    normals=context_world_normal[bidx].reshape(-1, 3),
+                    presence=gs_presence[bidx].reshape(-1, 1) if gs_presence is not None else None,
+                )
+            )
+        return flat
+
 
 class KelvinPointQueryCADecoder(KelvinDPTDecoder):
     """Selective point-query Gaussian head on top of the shared DPT heads.
@@ -533,7 +605,9 @@ class KelvinPointQueryCADecoder(KelvinDPTDecoder):
     The module hierarchy intentionally matches the released checkpoint. The
     public-only decode method omits training supervision and dynamic-layer
     construction; dynamic-track filtering is performed by the inference
-    wrapper after sparse Gaussians have been emitted.
+    wrapper after sparse Gaussians have been emitted. The inherited ``decode``
+    (training composition) adds both: the dense supervision heads as is, and
+    the sparse Gaussians split into static and dynamic layers by source pixel.
     """
 
     config: KelvinPointQueryCADecoderConfig
@@ -592,6 +666,51 @@ class KelvinPointQueryCADecoder(KelvinDPTDecoder):
         n_scales = len(model_config.encoder.take_block_indices)
         self.ca_kv_proj = nn.Linear(n_scales * embed_dim, embed_dim, bias=False)
         self.gs_linear = nn.Linear(embed_dim, gaussians_per_token * n_gaussian_parameters)
+
+    def _decode_gaussians(
+        self,
+        encoded_latent: KelvinMultiscaleFeaturesLatent,
+        img_feats: list[torch.Tensor],
+        renderings: list,
+        *,
+        pred_depth: torch.Tensor,
+        context_rgb: torch.Tensor,
+        context_world_normal: torch.Tensor,
+        context_semantic_logits: torch.Tensor,
+        scene_rescale: float,
+    ) -> list[_FlatGaussians]:
+        """Training composition (``decode``): the sparse Gaussians of :meth:`decode_static_gaussians`, built from the
+        same full-resolution points as ``KelvinStaticCore``; ``decode`` splits them into the static and dynamic layers
+        through their source pixels."""
+        B = pred_depth.shape[0]
+        full_xyz = torch.stack(
+            [
+                renderings[bidx].rays[..., :3]
+                + renderings[bidx].rays[..., 3:] * (pred_depth[bidx] / renderings[bidx].distance_to_depth_scale)
+                for bidx in range(B)
+            ]
+        )
+        sparse = self.decode_static_gaussians(
+            encoded_latent,
+            full_xyz=full_xyz,
+            context_rgb=context_rgb,
+            context_semantic_logits=context_semantic_logits,
+            context_world_normal=context_world_normal,
+            scene_rescale=scene_rescale,
+        )
+        return [
+            _FlatGaussians(
+                xyz=sparse.positions[bidx],
+                rotation=sparse.rotations[bidx],
+                scale=sparse.scales[bidx],
+                opacity=sparse.densities[bidx],
+                rgb=sparse.rgb[bidx],
+                semantic_class=sparse.semantic_class[bidx],
+                normals=sparse.normals[bidx],
+                source_indices=sparse.source_indices[bidx],
+            )
+            for bidx in range(B)
+        ]
 
     @torch.autocast("cuda", enabled=False)
     def decode_static_gaussians(

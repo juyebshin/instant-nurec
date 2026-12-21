@@ -315,10 +315,12 @@ class TrainingLosses(torch.nn.Module):
         context: DataAndRenderingBatch,
         output: RenderOutput | None = None,
         supervision: DataAndRenderingBatch | None = None,
+        extra_values: dict[str, torch.Tensor] | None = None,
     ) -> LossReturn:
+        """``extra_values``: losses computed by the caller (outside_reprojection), weighted like the others."""
         context_values, context_skipped = self._context_losses(pack, context)
         render_values, render_skipped = self._render_losses(output, supervision)
-        values = context_values | render_values
+        values = context_values | render_values | (extra_values or {})
         weights = self.config.model_dump()
         if not values:
             raise RuntimeError("No training loss is active for this batch; check labels and loss weights")

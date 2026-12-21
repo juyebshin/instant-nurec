@@ -1,0 +1,121 @@
+# pa-front on the overfit10 runs (2026-12-08): the released front-camera model (instant_nurec_pa_front_1.1.0.pth; its
+# contract is one camera at 784x448, T = 18) fine-tuned on OpenScene CAM_F0 with the overfit10 LoRA recipe of
+# pmt_openscene_overfit10_sweeps_lora_lr10_r128_outside_reproj.yaml without the reprojection loss: stem + ViT blocks
+# 0-3 frozen, blocks 4-11 base frozen with LoRA rank 128 / alpha 128 at 10x lr, outside_supervision (2 depthless sweep
+# frames 0.25-2.5 s before / after the context window), the same 10 sweeps-index runs, seed, lr and batch.
+# Changes against that config:
+#   init: pa-front weights instead of pa-multiview (same 574 tensors and shapes, so init_full_keep_heads loads alike);
+#   cameras: CAM_F0 only, 8 -> 1 (pa-front contract);
+#   context and supervision at 784x448 instead of 504x280 (pa-front contract). Upstream's front render recipe
+#     (full_model_front_render.yaml) supervises 6 frames per camera at 1296x720 without the context frames; this keeps
+#     the PMT pattern: context frames + 1 in-window frame + 2 outside frames, all at the context resolution;
+#   T = 8 -> 18 (pa-front contract; 0.5 s gap kept, so a window spans 8.5 s); all 10 runs have >= 133 keyframes;
+#   8 epochs instead of 4: 200 samples per run per epoch = 250 steps, 2000 steps (1600 samples per run). Warmup stays
+#     200 steps. post_processing start 1000 -> 2000 so the affine head stays untrained, as in the 1000-step arms;
+#   loss.outside_reprojection off. For B2-R's setting add `outside_reprojection: 0.1` to the loss block.
+# Val: openscene/val (307 geo-val runs) on CAM_F0 at 784x448 and T = 8, as the T = 18 configs do (45 val runs have
+# < 18 keyframes), 50 batches. Not comparable with any multiview val/psnr.
+# Not comparable with any earlier run (weights, camera set, resolution, T and length all differ). The baseline is
+# the released pa-front zero-shot on E2 (tools/e2_extrap.py) and the merge diagnostic.
+# Batch 4 GPUs x 2 as the overfit10 arms. Peak memory and s/step: 1-GPU probe,
+# pmt_openscene_overfit10_sweeps_pafront_lora_r128_outside_probe.yaml.
+seed: 38
+out_dir: checkpoints/training     # relative to the repo root (scripts/train.sh cds there)
+phase: render
+reference_profile: full-model-front-v1
+
+logger:
+  name: csv
+  run_name: pmt-openscene-overfit10-sweeps-pafront-lora-r128-outside
+
+_sampling: &sampling
+  camera_subsampler: {frame_width: 784, frame_height: 448}   # pa-front contract
+  n_frames_per_sample: 18              # pa-front contract; val overrides to 8
+  frame_gap_us: 500000
+  semantic_remap: {5: 3, 6: 3, 7: 0}   # index LUT is 8-class: LANE, CROSSWALK -> ROAD; BOUNDARY -> OTHERS
+  cuboid_tracks: {}                    # on, NCore defaults: DYNAMIC if it travels > 1.5 m (or is a pedestrian /
+                                       # bicycle); boxes within +-1 s of the context span; self-boxes < 3 m skipped
+  supervision_frame_batch:
+    n_frames_per_camera: 1
+    prepend_timestamps_us: 100000
+    append_timestamps_us: 100000
+    sample_strategy: random
+    camera_subsampler: {frame_width: 784, frame_height: 448}
+    include_context_frames: true
+_openscene_cams: &openscene_cams [CAM_F0]   # pa-front: one front camera
+
+dataset:
+  train:
+    <<: *sampling
+    index_paths:
+      - /home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps/train/2021.05.12.22.00.38_veh-35_01008_01518_0-169.pkl
+      - /home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps/train/2021.06.09.14.50.36_veh-26_01698_01771_0-144.pkl
+      - /home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps/train/2021.06.14.14.03.45_veh-38_02112_03169_1955-2100.pkl
+      - /home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps/train/2021.06.14.18.42.45_veh-12_01345_01523_181-352.pkl
+      - /home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps/train/2021.07.09.16.12.19_veh-26_06964_07035_0-141.pkl
+      - /home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps/train/2021.08.17.13.15.12_veh-45_00168_00302_0-143.pkl
+      - /home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps/train/2021.08.17.17.17.01_veh-45_00207_00594_0-160.pkl
+      - /home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps/train/2021.08.24.14.35.46_veh-45_00011_00162_0-154.pkl
+      - /home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps/train/2021.09.14.18.43.41_veh-45_00885_00952_0-133.pkl
+      - /home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps/train/2021.09.14.20.42.30_veh-45_00464_00579_0-229.pkl
+    camera_ids: *openscene_cams
+    n_samples_per_sequence: 200    # 10 runs x 200 = 2000 samples / epoch = 250 steps at 4 GPUs x batch 2
+    outside_supervision: {frames_per_camera: 2, offset_min_us: 250000, offset_max_us: 2500000}
+  val:
+    <<: *sampling
+    index_paths: [/home1/irteam/workspace/instant-nurec/data/index/geo/openscene/val]
+    n_frames_per_sample: 8         # all 307 val runs eligible (45 have < 18 keyframes)
+    camera_ids: *openscene_cams
+    n_samples_per_sequence: 1
+
+model:
+  freeze_encoder: false
+  encoder_frozen_blocks: 4      # stem + blocks 0-3 frozen; camera encoder trainable
+  encoder_lora: {rank: 128, alpha: 128.0, lr_scale: 10.0}   # blocks 4-11: base frozen, LoRA at 10x lr
+  init_weights_paths:
+    full: /home1/irteam/workspace/instant-nurec/checkpoints/pth/instant_nurec_pa_front_1.1.0.pth
+  init_full_keep_heads: true     # keeps the released Gaussian, affine and motion heads
+  post_processing:
+    enabled: true
+    optimization_start_global_step: 2000   # = never (2000 steps), as in the 1000-step overfit10 arms
+  decoder:
+    name: dpt-decoder
+    n_semantic_classes: 5          # released head as is; no widening
+
+system:
+  max_epochs: 8                  # 2000 steps
+  train_batch_size: 2
+  val_batch_size: 2
+  train_num_workers: 16
+  val_num_workers: 4
+  precision: bf16-mixed
+  accelerator: gpu
+  devices: 4                     # DDP: launch with TORCH_NCCL_USE_COMM_NONBLOCKING=0 NCCL_COMM_BLOCKING=1
+  num_nodes: 1
+  strategy: auto
+  enable_render_global_step: 0
+  limit_val_batches: 50
+  log_every_n_steps: 10
+  save_every_n_train_steps: 500
+  checkpoint_monitor: val/psnr
+  checkpoint_mode: max
+  save_top_k: 2
+  optimizer:
+    lr: 5.7e-5                   # pilot's 2e-5 at batch 1, x sqrt(8) for total batch 8 (4 GPUs x 2)
+  scheduler:
+    warmup_steps: 200
+
+# As pmt_geo_av2_nusc_waymo.yaml. A render-phase loss block must list every weight (omitted ones become 0).
+loss:
+  primitive_sky_cubemap: 0.01
+  primitive_rgb: 0.1
+  primitive_distance: 1.0
+  primitive_distance_gradient: 1.0
+  primitive_semantics: 0.1
+  primitive_normal: 0.2
+  primitive_velocity: 1.0
+  rgb: 1.0
+  lpips: 0.2
+  distance: 0.1
+  background: 2.0
+  background_requires_semantics: true   # unmasked sky must not be a foreground target

@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -252,10 +252,14 @@ def render_reference_video(
     path: Path,
     frames_dir: Path | None = None,
     opacity_dir: Path | None = None,
+    frame_renderer: Callable[[DataAndRenderingBatch, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+    | None = None,
 ) -> RenderVideoStats:
     """Render every source exposure while keeping only one frame's rays live. ``frames_dir``: also write each
     frame there as ``<end-of-exposure timestamp us>.png`` (the pixels the MP4 encodes, before its lossy compression).
-    ``opacity_dir``: also write each frame's Gaussian opacity there, same name, 8-bit grayscale (255 = opaque)."""
+    ``opacity_dir``: also write each frame's Gaussian opacity there, same name, 8-bit grayscale (255 = opaque).
+    ``frame_renderer(context, end-of-exposure timestamp us)``: renders each frame instead of
+    ``render_composited_frame(primitive, context)``, with the same returns (``ProximityRenderer.render``)."""
 
     ffmpeg = require_ffmpeg()
     sensor_id, calibration, timestamps = _single_camera_sequence(full_camera_rig)
@@ -310,7 +314,10 @@ def render_reference_video(
                         unique_frame_idx=unique_frame_idx,
                         device=device,
                     )
-                    composed, opacity, sky = render_composited_frame(primitive, context)
+                    if frame_renderer is None:
+                        composed, opacity, sky = render_composited_frame(primitive, context)
+                    else:
+                        composed, opacity, sky = frame_renderer(context, int(timestamps[frame_idx, 1]))
                     if composed.shape != (height, width, 3):
                         raise ValueError(
                             f"Rendered frame has shape {tuple(composed.shape)}, expected {(height, width, 3)}"

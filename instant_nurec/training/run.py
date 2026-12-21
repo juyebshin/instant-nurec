@@ -212,6 +212,10 @@ def run_training(config: TrainingConfig) -> Path:
         # Required for the official epoch/item/global-seed dataset RNG.
         reload_dataloaders_every_n_epochs=1,
     )
+    # The learned sky decoder builds a buffer on "cuda". Without this, every rank opens a CUDA context on GPU 0
+    # (616 MiB each), because Lightning sets the rank's device only inside fit().
+    if trainer.strategy.root_device.type == "cuda":
+        torch.cuda.set_device(trainer.strategy.root_device)
     system = TrainingSystem(config)
     trainer.fit(
         system,

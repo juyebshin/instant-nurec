@@ -144,3 +144,16 @@ class GaussianActivations(nn.Module):
         self.scale = ScaleActivation(config)
         self.rotation = RotationActivation()
         self.opacity = OpacityActivation(config)
+
+    def opacity_and_presence(self, logits: Tensor) -> tuple[Tensor, Tensor | None]:
+        """The Gaussian head's opacity channels -> (composite opacity, presence or None).
+
+        One channel (the released head): its opacity, and no presence. Two channels
+        (``KelvinDPTDecoderConfig.presence_split``): the released logit ``a`` and a selection logit ``s``. The
+        composite opacity ``sigmoid(a + s + shift)`` sends no gradient into ``a``, and the presence
+        ``sigmoid(a + shift)`` none into ``s``; with ``s == 0`` both equal the one-channel opacity exactly.
+        """
+        if logits.shape[-1] == 1:
+            return self.opacity(logits), None
+        presence_logit, selection_logit = logits.split(1, dim=-1)
+        return self.opacity(presence_logit.detach() + selection_logit), self.opacity(presence_logit)

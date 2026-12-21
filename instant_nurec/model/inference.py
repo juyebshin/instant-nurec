@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 
+from dataclasses import replace
 from typing import Literal
 
 import torch
@@ -64,7 +65,7 @@ class KelvinInferenceModel(nn.Module):
         expected_frames: Number of input frames per inference sample.
         expected_height: Input image height after preprocessing.
         expected_width: Input image width after preprocessing.
-        include_dynamic: Retain temporal Gaussian layers for dense PA profiles.
+        include_dynamic: Retain temporal Gaussian layers (dense and point-query decoders).
         motion_source: Use NCore tracks or the decoder's learned motion.
     """
 
@@ -181,6 +182,8 @@ class KelvinInferenceModel(nn.Module):
             # index so cuboid-track association uses the aligned time.
             source_indices_v = source_indices[0].long()
             ray_ts = ray_ts.reshape(-1, 1)[source_indices_v]
+            if target_timestamps_us_list is not None:
+                target_timestamps_us_list = [t.reshape(-1, 1)[source_indices_v] for t in target_timestamps_us_list]
 
         tracks_idx = associate_points_with_cuboid_tracks(
             points=gs_xyz_v,
@@ -234,11 +237,19 @@ class KelvinInferenceModel(nn.Module):
         warped_points: list[torch.Tensor] | None,
         motion_time_bounds_us: torch.Tensor | None,
     ) -> KelvinDynamicLayer:
-        points = output.positions[0]
+        points = output.positions[0].reshape(-1, 3)
+        source = output.source_indices[0].long() if output.source_indices is not None else None
+
+        def at_source(x: torch.Tensor, channels: int) -> torch.Tensor:
+            """Per-pixel (V, H, W, C) -> (N, C), one row per Gaussian; sparse outputs take their source pixel's."""
+            x = x.reshape(-1, channels)
+            return x if source is None else x[source]
+
         if warped_points is None:
+            # The motion head is dense for both decoders; a sparse Gaussian moves with its source pixel's flow.
             prev_flow, next_flow = self.static_core.decoder.context_motion_head(
                 unpack_optional(output.encoded_latent),
-                output_shape=points.shape[1:3],
+                output_shape=timestamps[1].shape[1:3],
                 fusion_features=None,
                 chunk_size=self.static_core.decoder.config.dpt_chunk_size,
                 time_remappings=[time_remapping],
@@ -246,12 +257,12 @@ class KelvinInferenceModel(nn.Module):
                 prev_target_timestamps_us=timestamps[0].unsqueeze(0),
                 next_target_timestamps_us=timestamps[2].unsqueeze(0),
             )
-            prev_points = points + prev_flow[0] / self.scene_rescale
-            next_points = points + next_flow[0] / self.scene_rescale
+            prev_points = points + at_source(prev_flow[0], 3) / self.scene_rescale
+            next_points = points + at_source(next_flow[0], 3) / self.scene_rescale
         else:
             prev_points, next_points = warped_points
         indices = torch.where(dynamic_mask.reshape(-1))[0]
-        keyframe_timestamps = torch.stack([t.reshape(-1)[indices] for t in timestamps], dim=1)
+        keyframe_timestamps = torch.stack([at_source(t, 1).reshape(-1)[indices] for t in timestamps], dim=1)
         if motion_time_bounds_us is not None:
             # Positions were queried at these effective times, not the requested
             # times. Keep endpoint timing in the stored motion representation.
@@ -271,14 +282,51 @@ class KelvinInferenceModel(nn.Module):
         )
         return layer.ensure_minimum_density(0.75)
 
+    _OWN_LAST_FIELDS = ("positions", "rotations", "scales", "densities", "rgb", "semantic_class", "normals")
+
+    def _own_last_output(self, output: KelvinStaticOutput, tensors: tuple, rendering) -> KelvinStaticOutput:
+        """``output`` with each view's per-pixel fields taken from a pass on the views at or before its position
+        (its rank in its camera's time order), so that every view is the last frame of the pass that made it.
+
+        The static head makes a view's copy of a surface transparent when another input view sees that surface
+        from closer; on a forward drive that is a later frame, so in the full pass the early frames' own copies are
+        mostly transparent. In the pass that ends at a view no later frame exists. The last position is the full
+        pass itself. Cost: one pass per position (positions 0..T-2) on top of ``output``.
+        """
+        assert output.source_indices is None, "own-last copies need pixel-aligned (dense) outputs"
+        camera_idxs = tensors[-1][0].cpu()
+        view_end_us = rendering.timestamps_startend_us_cpu[:, 1]
+        position = torch.empty_like(camera_idxs)
+        for camera in camera_idxs.unique():
+            views = torch.where(camera_idxs == camera)[0]
+            position[views[torch.argsort(view_end_us[views])]] = torch.arange(len(views))
+        names = self._OWN_LAST_FIELDS + (("presence",) if output.presence is not None else ())
+        fields = {name: getattr(output, name).clone() for name in names}
+        device = tensors[0].device
+        for p in range(int(position.max())):
+            keep = torch.where(position <= p)[0]
+            sub = self.static_core(*(t.index_select(1, keep.to(device)) for t in tensors))
+            last = position[keep] == p
+            for name, value in fields.items():
+                value[:, keep[last].to(device)] = getattr(sub, name)[:, last.to(device)]
+            del sub
+        return replace(output, **fields)
+
     def reconstruct(
         self,
         context: list[DataAndRenderingBatch],
         cuboid_tracks: list[CuboidTracks] | None = None,
         own_sensor_idxs: set[int] | None = None,
+        *,
+        own_last: bool = False,
+        tag_sources: bool = False,
     ) -> list[KelvinInstantNuRecPrimitive]:
         """``own_sensor_idxs`` (None: all) keeps only the static Gaussians of those sensors' pixels; every context
-        image still enters the model. Dynamic layers are not filtered (``PrimitiveMergeConfig.own_camera_ids``)."""
+        image still enters the model. Dynamic layers are not filtered (``PrimitiveMergeConfig.own_camera_ids``).
+
+        ``own_last``: the static layer holds the own-last copies (``_own_last_output``) and the dynamic layer is
+        empty. ``tag_sources``: the static layer carries each Gaussian's ray origin (``source_origins``). Both are
+        for the proximity renderer (``PredictConfig.proximity_render``); off, the output is unchanged."""
         if self.motion_source == "learned":
             cuboid_tracks = None
         primitives: list[KelvinInstantNuRecPrimitive] = []
@@ -286,11 +334,13 @@ class KelvinInferenceModel(nn.Module):
             tensors = self._extract_tensors(batch)
             self._validate_input_shape(tensors[0])
             tracks = cuboid_tracks[bidx] if cuboid_tracks is not None else None
-            learned_motion = self.include_dynamic and (tracks is None or tracks.n_tracks == 0)
+            learned_motion = self.include_dynamic and (tracks is None or tracks.n_tracks == 0) and not own_last
             output = self.static_core(*tensors, retain_features=learned_motion)
             rendering = unpack_optional(unpack_optional(batch.rendering).camera)
+            if own_last:
+                output = self._own_last_output(output, tensors, rendering)
             target_timestamps = None
-            if self.include_dynamic:
+            if self.include_dynamic and not own_last:
                 source_timestamps = unpack_optional(rendering.rays_timestamps_us)
                 time_remapping = TimeRemapping.from_timestamps_startend_us(
                     rendering.timestamps_startend_us_cpu, tensors[-1][0].cpu()
@@ -317,9 +367,11 @@ class KelvinInferenceModel(nn.Module):
                 rgb=output.rgb[0].reshape(-1, 3)[static_idx],
                 semantic_class=output.semantic_class[0].reshape(-1)[static_idx].unsqueeze(-1).to(torch.uint8),
                 normals=output.normals[0].reshape(-1, 3)[static_idx],
+                source_origins=tensors[3][0].reshape(-1, 6)[static_idx, :3].float() if tag_sources else None,
+                presence=output.presence[0].reshape(-1, 1)[static_idx] if output.presence is not None else None,
             )
             dynamic_layer = self._empty_dynamic_layer(static_layer.positions.device)
-            if self.include_dynamic:
+            if self.include_dynamic and not own_last:
                 dynamic_layer = self._decode_dynamic_layer(
                     output, dynamic_mask, [prev_timestamps, source_timestamps, next_timestamps],
                     time_remapping, warped_points, motion_time_bounds,

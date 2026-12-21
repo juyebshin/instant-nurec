@@ -176,6 +176,7 @@ The following inference profiles are available:
 | `pa-front` | Front-camera profile. **Dense pixel-aligned** Gaussians. | 18 × `camera_front_wide_120fov`, 784×448 |
 | `pa-multiview` | 1, 3, or 5 cameras. **Dense pixel-aligned** Gaussians. | 18 frames per camera across front-wide, cross-left, and cross-right, 504×280 (54 images total) |
 | `pq-front` | Fixed front-wide camera. **Selective point-query** Gaussians (fewer outputs). | 18 × `camera_front_wide_120fov`, 784×448 |
+| `pq-multiview` | This branch, not a release: the `pq-front` weights on 1, 3, or 5 cameras (no weight is camera-specific). The released heads saw only the front camera. | 18 frames per camera across front-wide, cross-left, and cross-right, 784×448 (54 images total) |
 
 ##### First run — end-to-end on a public demo clip
 
@@ -211,8 +212,9 @@ runs only when the flag is set).
 To run another model on the same clip, select its profile, such as
 `--model pa-multiview` or `--model pq-front`.
 
-For `pa-front` or `pa-multiview`, add `--include-dynamic` to retain dynamic
-Gaussians. Motion uses NCore cuboid tracks by default; use
+Add `--include-dynamic` to retain dynamic Gaussians. For `pq-front` (this
+branch, 2026-12-17), each sparse Gaussian moves with its source pixel's
+motion. Motion uses NCore cuboid tracks by default; use
 `--motion-source learned` for model-predicted motion instead.
 
 ```bash
@@ -237,7 +239,7 @@ the stem is `<sequence_id>`; without it, each stem is
 | `<stem>.ply` | Static 3D Gaussian scene. |
 | `<stem>.sky.npz` | World-aligned cubemap, visibility mask, per-camera affine matrices, face order, and format metadata. Keep this machine-readable sidecar next to the PLY. |
 | `<stem>.sky.png` | 3×2 cubemap-face layout for a quick visual check; this is an atlas, not a camera render. |
-| `<stem>.dynamic.npz` | Dynamic Gaussians and motion keyframes. Written with `--include-dynamic` (dense PA profiles). |
+| `<stem>.dynamic.npz` | Dynamic Gaussians and motion keyframes. Written with `--include-dynamic`. |
 | `<stem>.render.png` | First context frame with the cubemap alpha-composited behind the Gaussians and the camera affine correction applied. Written only with `--render-preview`. |
 | `<stem>.render.mp4` | Every original frame from the first context camera, rendered at the profile resolution with its calibrated projection, exposure start/end trajectory, rolling shutter, sky, and camera affine. Written only with `--merge --render-video`. |
 
@@ -381,15 +383,15 @@ Output bundles are written under
 
 | flag | default | purpose |
 | --- | --- | --- |
-| `--model` | `pa-front` | Input/checkpoint profile: `pa-front`, `pa-multiview`, or `pq-front`. |
+| `--model` | `pa-front` | Input/checkpoint profile: `pa-front`, `pa-multiview`, `pq-front`, or `pq-multiview` (this branch). |
 | `--ncore-path` | (required) | A `.json` file (single sequence) or a `.lst` manifest (one JSON path per line). |
 | `--output-dir` | (required) | Directory the pipeline writes PLY and sky-output bundles into. |
 | `--merge` | absent (false) | Boolean flag. When set, merges per-chunk primitives into a single frustum-ownership PLY per sequence (`<seq>.ply`) and runs kl-optimal voxelization (target count from `--n-gaussians`). Absent (default): per-chunk PLYs (`<seq>_chunk{N}.ply`), no voxelization. |
 | `--n-gaussians` | `2000000` | Target number of static Gaussians after voxelization. Only consulted when `--merge` is set. The voxel size is searched iteratively via bracketed binary search to land the count in `[0.9 * target, target]`. |
 | `--own-camera-id` | absent (all context cameras) | With `--merge` only. Repeat once per camera. Every context camera still enters the model, but only these cameras' static Gaussians are kept and only their frusta decide chunk ownership; dynamic layers are not filtered. Absent: all context cameras' Gaussians are kept and all of them own (released behaviour, including the rear cameras of a 5-camera run). |
-| `--camera-id` | profile-dependent | Override a context camera. Repeat once per camera in canonical order. `pa-front` requires 1; `pa-multiview` supports 1, 3, or 5; `pq-front` is fixed to `camera_front_wide_120fov`. |
+| `--camera-id` | profile-dependent | Override a context camera. Repeat once per camera in canonical order. `pa-front` requires 1; `pa-multiview` supports 1, 3, or 5; `pq-front` is fixed to `camera_front_wide_120fov`; `pq-multiview` supports 1, 3, or 5. |
 | `--max-chunks` | `8` | Maximum number of time-chunks processed per clip. One chunk spans up to 13.5 s, so the default covers 108 s. Longer clips are truncated and a `WARNING` logs the required value. |
-| `--include-dynamic` | absent (false) | Retain motion layers for `pa-front` / `pa-multiview`, export `<stem>.dynamic.npz`, and include moving Gaussians in optional renders. |
+| `--include-dynamic` | absent (false) | Retain motion layers, export `<stem>.dynamic.npz`, and include moving Gaussians in optional renders. |
 | `--motion-source` | `tracks` | Choose `tracks` (NCore cuboid trajectories) or `learned` (model motion prediction, ignoring cuboid tracks). Learned requires `--include-dynamic`. |
 | `--render-preview` | absent (false) | Write `<stem>.render.png` for the first context frame of each exported PLY, using the calibrated NCore F-theta projection, exposure trajectory, and sky. Requires `uv sync --extra render`. |
 | `--render-video` | absent (false) | Write `<stem>.render.mp4` from every original frame of the first context camera, using calibrated NCore F-theta rays, rolling-shutter poses, sky, and camera affine. Requires one resolved sequence, `--merge`, enough `--max-chunks` for full coverage, `uv sync --extra render`, and `ffmpeg` with `libx264`. |

@@ -131,7 +131,7 @@ Launch anything longer than ~2 minutes detached (`setsid nohup … > log 2>&1 &`
 - Configs are pydantic schemas (`config_schema/`). A YAML file goes through
   `TrainingConfig.model_validate`.
 - The decoder is a discriminated union on `name` (`dpt-decoder` | point-query). The training composition
-  rejects point-query.
+  builds point-query only from a full point-query checkpoint with `init_full_keep_heads` (2026-12-16).
 - `TrainingConfig.model_post_init` silently overrides YAML values. With `phase: render` it forces
   `enable_render_global_step = 0`, fills in the render-phase loss weights when `loss` is omitted, and
   upgrades `strategy: auto` to `ddp_find_unused_parameters_true`. `INSTANT_NUREC_RUN_ID` overrides

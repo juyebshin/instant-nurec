@@ -85,6 +85,17 @@ class KelvinDPTDecoderConfig(BaseConfigSchema):
         default=5,
         description="5 = released classes; 8 adds LANE / CROSSWALK / BOUNDARY (KelvinSemanticClass order)",
     )
+    presence_split: bool = Field(
+        default=False,
+        description=(
+            "Split the Gaussian opacity into a presence channel (the released opacity logit; at the head, trained "
+            "only by the per-view render loss, TrainingLossConfig.render_local) and a selection logit added to it "
+            "for the composite opacity (at the head, trained by the composite render; the trunk and encoder are "
+            "shared, so each loss moves both). Adds a 9th output row to the Gaussian head, zero-initialised when the "
+            "head is loaded (init_full_keep_heads) or built from DAv3, so step 0 renders as the 8-row head; a full "
+            "init that reinitialises the Gaussian head leaves all 9 rows random. Off: the released head."
+        ),
+    )
 
     def model_post_init(self, __context) -> None:
         assert self.dpt_dim > 0, "DPT dimension must be positive"

@@ -18,6 +18,7 @@ from __future__ import annotations
 import gc
 import logging
 
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -33,6 +34,7 @@ from instant_nurec.model.inference import KelvinInferenceModel
 from instant_nurec.predict.export_ply import export_ply
 from instant_nurec.predict.export_sky import export_sky
 from instant_nurec.predict.export_cameras import export_cameras
+from instant_nurec.predict import proximity_render
 from instant_nurec.predict.export_dynamic import export_dynamic
 from instant_nurec.predict.primitive_merge import KelvinPrimitiveMerge
 from instant_nurec.predict.render_preview import render_reference_preview
@@ -40,6 +42,7 @@ from instant_nurec.predict.render_video import encode_video, render_reference_vi
 from instant_nurec.primitives.base import BaseInstantNuRecPrimitive
 from instant_nurec.primitives.kelvin_primitive import KelvinInstantNuRecPrimitive
 from instant_nurec.utils.batch import DataAndRenderingBatch, InstantNuRecDataBatch
+from instant_nurec.utils.geometry import tquat_to_se3_matrix
 from instant_nurec.utils.misc import unpack_optional
 from instant_nurec.utils.types import RigTrajectories
 
@@ -69,14 +72,15 @@ class GaussiansInstantNuRecSystem(nn.Module):
         return next(self.parameters()).device
 
     def forward(
-        self, batch: InstantNuRecDataBatch, own_sensor_idxs: set[int] | None = None
+        self, batch: InstantNuRecDataBatch, own_sensor_idxs: set[int] | None = None, **reconstruct_kwargs
     ) -> list[BaseInstantNuRecPrimitive]:
         cuboid_tracks = None
         if batch.cuboid_tracks is not None:
             cuboid_tracks = [CuboidTracks.Factory.from_pack(ct) for ct in batch.cuboid_tracks]
 
         batch.context = self.model.prepare_context(batch.context)
-        return self.model.reconstruct(batch.context, cuboid_tracks, own_sensor_idxs=own_sensor_idxs)
+        return self.model.reconstruct(batch.context, cuboid_tracks, own_sensor_idxs=own_sensor_idxs,
+                                      **reconstruct_kwargs)
 
     def _own_sensor_idxs(self) -> set[int] | None:
         """Sensor indices of ``primitive_merge.own_camera_ids``; None when that is off or merge is off."""
@@ -100,18 +104,46 @@ class GaussiansInstantNuRecSystem(nn.Module):
         _CHUNK_SIZE = 1  # not a config knob; the model expects B=1.
         own_sensor_idxs = self._own_sensor_idxs()
         primitives_list: list[BaseInstantNuRecPrimitive] = []
+        proximity = getattr(self.predict_config, "proximity_render", False)
+        if proximity and not self.predict_config.primitive_merge.enabled:
+            raise ValueError("proximity_render renders the merged scene's frames; it requires primitive_merge")
+        own_last_layers, spans_us, centres = [], [], []  # proximity_render only
 
         inner_batch_idx: int = 0
         progress_bar = tqdm(total=len(batch), desc="Predicting in chunks")
         while inner_batch_idx < len(batch):
             batch_chunk = batch[inner_batch_idx : inner_batch_idx + _CHUNK_SIZE]
-            primitives_chunk_list = self.forward(batch_chunk, own_sensor_idxs)
+            primitives_chunk_list = self.forward(batch_chunk, own_sensor_idxs, tag_sources=proximity)
             context_rig_list = batch_chunk.context_rig if batch_chunk.context_rig is not None else None
+            unpruned = [p.static_layer for p in primitives_chunk_list] if proximity else []
             for i in range(len(primitives_chunk_list)):
                 context_rig_i = context_rig_list[i] if context_rig_list is not None else None
                 primitives_chunk_list[i] = primitives_chunk_list[i].preprocess_for_export(
                     batch_chunk.context[i], self.export_preprocess, context_rig=context_rig_i
                 )
+            if proximity:
+                if all(layer.presence is not None for layer in unpruned):
+                    # presence-split head: its presence copies stand in for the own-last passes
+                    threshold = self.export_preprocess.density_prune_threshold
+                    own_layers = [proximity_render.presence_copies(layer, threshold) for layer in unpruned]
+                else:
+                    own_last_list = self.forward(batch_chunk, own_sensor_idxs, own_last=True, tag_sources=True)
+                    own_layers = [
+                        own.preprocess_for_export(
+                            batch_chunk.context[i], self.export_preprocess,
+                            context_rig=context_rig_list[i] if context_rig_list is not None else None,
+                        ).static_layer
+                        for i, own in enumerate(own_last_list)
+                    ]
+                    del own_last_list
+                for i, own in enumerate(own_layers):
+                    own_last_layers.append(proximity_render.slim_layer(own, "cpu"))
+                    rendering = unpack_optional(unpack_optional(batch_chunk.context[i].rendering).camera)
+                    stamps = rendering.timestamps_startend_us_cpu[:, 1]
+                    spans_us.append((int(stamps.min()), int(stamps.max())))
+                    centres.append(tquat_to_se3_matrix(rendering.poses_tquat_startend[:, 1], unbatch=False)[:, :3, 3]
+                                   .float().cpu())
+                del own_layers, unpruned
             primitives_list.extend(primitives_chunk_list)
             inner_batch_idx += _CHUNK_SIZE
             progress_bar.update(_CHUNK_SIZE)
@@ -119,7 +151,28 @@ class GaussiansInstantNuRecSystem(nn.Module):
 
         # Merge the primitives if enabled
         if self.predict_config.primitive_merge.enabled:
-            primitive_merge = KelvinPrimitiveMerge(self.predict_config.primitive_merge)
+            primitive_merge = KelvinPrimitiveMerge(
+                self.predict_config.primitive_merge,
+                motion_source=self.predict_config.motion_source,
+                cuboids_dims_padding=self.model.cuboids_dims_padding,
+            )
+            renderer = None
+            if proximity:
+                kelvin_list = cast(list[KelvinInstantNuRecPrimitive], primitives_list)
+                _, y_inv_matrices = primitive_merge._merge_affine_matrices([p.affine_matrix for p in kelvin_list])
+                chunks = proximity_render.build_proximity_chunks(
+                    kelvin_list, own_last_layers, unpack_optional(batch.context_rig), spans_us, centres,
+                    y_inv_matrices,
+                )
+                renderer = proximity_render.ProximityRenderer(chunks, kelvin_list[0].affine_matrix, self.device)
+                # the merge never sees the source tags, so its outputs are those of proximity_render off
+                primitives_list = [
+                    KelvinInstantNuRecPrimitive(
+                        static_layer=replace(p.static_layer, source_origins=None), dynamic_layers=p.dynamic_layers,
+                        sky_cubemap=p.sky_cubemap, sky_cubemap_mask=p.sky_cubemap_mask, affine_matrix=p.affine_matrix,
+                    )
+                    for p in kelvin_list
+                ]
             merged_primitive, batch = primitive_merge.merge_primitives_and_batch(
                 primitives_list, batch, own_sensor_idxs
             )
@@ -129,7 +182,10 @@ class GaussiansInstantNuRecSystem(nn.Module):
         gc.collect()
         torch.cuda.empty_cache()
 
-        return {"primitives": primitives_list, "batch": batch}
+        outputs = {"primitives": primitives_list, "batch": batch}
+        if proximity:
+            outputs["proximity"] = renderer
+        return outputs
 
     def on_predict_batch_end(self, outputs, batch) -> None:
         # Ensure outputs are not None and contain the required keys
@@ -142,6 +198,7 @@ class GaussiansInstantNuRecSystem(nn.Module):
 
         if out_batch.meta is None or out_batch.context_rig is None:
             return
+        proximity_renderer = outputs.get("proximity")
 
         def export_chunk(
             primitive: BaseInstantNuRecPrimitive,
@@ -235,6 +292,20 @@ class GaussiansInstantNuRecSystem(nn.Module):
                 if getattr(self.predict_config, "save_video_opacity", False):
                     print(f"Wrote {video_stats.frame_count:,} opacity frames as PNG: "
                           f"{(path.parent / 'opacity').resolve()}", flush=True)
+                if proximity_renderer is not None:
+                    proximity_stats = render_reference_video(
+                        cast(KelvinInstantNuRecPrimitive, primitive),
+                        full_camera_rig,
+                        path.with_suffix(".proximity.mp4"),
+                        frames_dir=path.parent / "proximity_images"
+                        if getattr(self.predict_config, "save_video_frames", False) else None,
+                        frame_renderer=proximity_renderer.render,
+                    )
+                    print(f"Wrote the proximity-render video ({proximity_stats.frame_count:,} frames, static layer and "
+                          f"sky only): {proximity_stats.path.resolve()}", flush=True)
+                    sidecar = path.with_suffix(".proximity.pt")
+                    proximity_renderer.save(sidecar, rig.T_world_base)  # the PLY's frame
+                    print(f"Wrote the proximity-render sidecar for tools/viewer.py: {sidecar.resolve()}", flush=True)
                 if getattr(self.predict_config, "source_video", False):
                     camera_id = predict_dataset.config.camera_ids[0]
                     stamps = full_camera_rig.rig_trajectories[0].cameras_frame_timestamps_us[camera_id][:, 1]

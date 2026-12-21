@@ -2,7 +2,11 @@
 
 argv: OUT LOG CKPT|released
 LOG is a 2 Hz OpenScene index pickle (every keyframe has MoGe-3 depth and an M2F mask).
-Chunks: the shipped predict chunking (--n-frames 8, 750 ms max gap, --max-chunks 32: whole log).
+Chunks: the shipped predict chunking (--n-frames 8, 750 ms max gap, --max-chunks 32: whole log); env E2_NFRAMES
+sets --n-frames (default 8; T = 12 for checkpoints trained at T = 12). Env E2_MODEL sets --model (default
+pa-multiview). Every model runs with --include-dynamic --motion-source learned, so the static layer drops every
+MOVABLE argmax Gaussian. pq-front ran without it until 2026-12-17 (the CLI refused it), dropping only the Gaussians
+in moving boxes (cuboid tracks); pq-front numbers from before then are not comparable with later ones.
 For chunk i and camera s, targets are keyframes of s that are not chunk i's context frames (>= 50 ms away), binned by
 time to chunk i's context span [lo_i, hi_i] (all cameras): inside, then 0-0.5 / 0.5-1 / 1-2 / 2-3 / 3-5 s before
 (behind) or after (ahead). One target per (chunk, camera, bin, side), the middle candidate.
@@ -13,8 +17,14 @@ Mask (labels only, so the same for every checkpoint):
   static:  not MOVABLE / EGO (dilated 2 px), not SKY, mask present.
 Metrics on the mask: PSNR of chunk i, PSNR of the view's nearest chunk (its same-camera context frame nearest in
 time) on the same pixels, and the rendered depth error |d_render / d_label - 1| (median) of chunk i.
+Env E2_LIDAR=1 (default off; 2026-12-21) also scores the rendered depth against the target keyframe's own LiDAR sweep
+(navsim lidar2global, points in annotated boxes removed as in tools/index_export/field_depth.py, projected on the
+index's pinhole camera, through the loader's z -> ray distance and min-pool crop, see-through returns dropped), on the
+row's mask and on all static pixels, each with a LiDAR return; the original label on the same pixels is the control.
+Writes e2l_<log>.npz: per scored row, histograms of d / d_lidar - 1 by LiDAR range (outputs/e2/cmp_lidar.py pools).
 """
 import json
+import os
 import os.path as osp
 import sys
 
@@ -34,11 +44,14 @@ from instant_nurec.utils.misc import unpack_optional
 
 OUT, LOG, CKPT = sys.argv[1], sys.argv[2], sys.argv[3]
 BINS = [(0, 500_000), (500_000, 1_000_000), (1_000_000, 2_000_000), (2_000_000, 3_000_000), (3_000_000, 5_000_000)]
+LIDAR = os.environ.get("E2_LIDAR") == "1"
+LBINS = [10.0, 20.0, 40.0, 80.0]  # LiDAR range bins 0-10 / 10-20 / 20-40 / 40-80 / 80+ m
 
 captured = {}
 prun.run_predict = lambda config: captured.setdefault("config", config)
-cli.main(["--model", "pa-multiview", "--index-path", LOG, "--output-dir", OUT, "--include-dynamic",
-          "--motion-source", "learned", "--merge", "--n-frames", "8", "--max-chunks", "32"]
+MODEL = os.environ.get("E2_MODEL", "pa-multiview")
+cli.main(["--model", MODEL, "--index-path", LOG, "--output-dir", OUT, "--include-dynamic", "--motion-source", "learned"]
+         + ["--merge", "--n-frames", os.environ.get("E2_NFRAMES", "8"), "--max-chunks", "32"]
          + ([] if CKPT == "released" else ["--checkpoint", CKPT]))
 config = captured["config"]
 
@@ -206,6 +219,43 @@ with torch.inference_mode():
 
     print(f"self-check: chunk 0 context frame covered by its own labels: {covered_self_check():.3f}", flush=True)
 
+    if LIDAR:  # each target keyframe's own LiDAR as ray distance on the render grid (0 = no return)
+        import pickle
+
+        from instant_nurec.datasets.pmt_index import z_to_ray_distance
+        from tools.index_export.field_depth import OPENSCENE, project, read_pcd, see_through, static_lidar
+
+        with open(LOG, "rb") as fh:  # the raw index: rig poses, tracks and cameras as the label exporter read them
+            raw = pickle.load(fh)
+        run_ = osp.basename(LOG)[:-4]
+        with open(OPENSCENE / "navsim_logs/trainval" / f"{run_.rsplit('_', 1)[0]}.pkl", "rb") as fh:
+            metas = {int(m_["timestamp"]): m_ for m_ in pickle.load(fh)}
+        ts_rig = np.asarray(raw["rig"]["timestamps_us"])
+        poses = np.asarray(raw["rig"]["T_ego_world"], np.float64)
+        origin = poses[0][:3, 3].copy()
+        hh, ww = dgt.shape[1:]
+        dgc = dgt.cuda()
+        lid = torch.zeros_like(dgc)
+        for (cam, k), g in fpos.items():
+            t = int(idx["frames"][cam][k]["t_us"])
+            m_ = metas[t]
+            L2W = np.asarray(m_["lidar2global"], np.float64)
+            pts = read_pcd(OPENSCENE / "sensor_blobs/all_sensor_blobs" / m_["lidar_path"])
+            pts = static_lidar([pts @ L2W[:3, :3].T + (L2W[:3, 3] - origin)], [t], raw.get("tracks", {}), origin)[0]
+            meta = raw["cameras"][cam]
+            K, wh = np.asarray(meta["K"], np.float64), tuple(meta["wh"])
+            T_wc = poses[int(np.abs(ts_rig - t).argmin())] @ np.asarray(meta["T_cam_ego"], np.float64)
+            T_wc[:3, 3] -= origin
+            z = project(pts, T_wc, K, wh).reshape(wh[1], wh[0]).astype(np.float32)
+            d_ = sub.apply_depth_data(z_to_ray_distance(z, K, wh))
+            lid[g] = torch.from_numpy(see_through(d_.ravel(), (ww, hh)).reshape(hh, ww)).to(lid)
+        both = static_px & (lid > 0) & (lid < 20) & (dgc > 0)
+        print(f"lidar self-check: original label vs own LiDAR, static px < 20 m: median |rel| "
+              f"{(dgc[both] / lid[both] - 1).abs().median().item():.3f} ({int(both.sum())} px, "
+              f"{int((lid > 0).sum()) / lid.shape[0]:.0f} returns per frame)", flush=True)
+        lbins = torch.tensor(LBINS, device=lid.device)
+        hists, hist_keys = [], []
+
     def render(prim, g):
         rgb, _, _ = rp.render_composited_frame(prim, hctx, frame_index=g)
         return rgb, LAST["dist"]
@@ -249,6 +299,26 @@ with torch.inference_mode():
                 row["psnr"] = (-10 * torch.log10(se)).item()
                 row["psnr_near"] = (-10 * torch.log10(se_n)).item()
                 row["depth_rel"] = (dist[m] / dgt[g].cuda()[m] - 1).abs().median().item()
+                if LIDAR:  # hist[mask (row mask, all static), source (render, label), LiDAR range bin, 400 bins]
+                    l_ = lid[g]
+                    h_ = np.zeros((2, 2, len(LBINS) + 1, 400), np.int32)
+                    for mi, mk in enumerate((m, static_px[g])):
+                        for si, src in enumerate((dist, dgc[g])):
+                            s_ = mk & (l_ > 0) & (src > 0)
+                            r_ = (src[s_] / l_[s_] - 1).float().clamp(-1, 0.99999)
+                            rb = torch.bucketize(l_[s_], lbins, right=True)
+                            for b_ in range(len(LBINS) + 1):
+                                h_[mi, si, b_] = torch.histc(r_[rb == b_], 400, -1, 1).int().cpu().numpy()
+                    s_ = m & (l_ > 0)
+                    row["lidar_n"] = int(s_.sum())
+                    if row["lidar_n"]:
+                        r_ = dist[s_] / l_[s_] - 1
+                        row["lidar_rel"] = r_.abs().median().item()
+                        row["lidar_bias"] = r_.median().item()
+                        s_ = s_ & (dgc[g] > 0)
+                        row["lidar_label_rel"] = (dgc[g][s_] / l_[s_] - 1).abs().median().item()
+                    hists.append(h_)
+                    hist_keys.append([row[k_] for k_ in ("chunk", "cam", "t", "side", "bin")])
             rows.append(row)
         del pi
         torch.cuda.empty_cache()
@@ -256,6 +326,13 @@ with torch.inference_mode():
 name = osp.basename(LOG)[:-4]
 json.dump(rows, open(f"{OUT}/e2_{name}.json", "w"), indent=1)
 ok = [r for r in rows if "psnr" in r]
+if LIDAR:
+    np.savez_compressed(f"{OUT}/e2l_{name}.npz", hist=np.stack(hists) if hists else np.zeros((0, 2, 2, 5, 400)),
+                        keys=np.array(json.dumps(hist_keys)))
+    lr = [r for r in ok if "lidar_rel" in r]
+    print(f"lidar self-check: {len(lr)} rows, render vs LiDAR median |rel| "
+          f"{np.median([r['lidar_rel'] for r in lr]):.3f}, "
+          f"label vs LiDAR {np.median([r['lidar_label_rel'] for r in lr]):.3f}", flush=True)
 print(f"pairs {len(rows)}, scored (>= 500 masked px) {len(ok)}, kept frac median "
       f"{np.median([r['kept_frac'] for r in rows]):.2f}", flush=True)
 labels_ = [("inside", 0)] + [(s, b) for s in ("behind", "ahead") for b in range(len(BINS))]

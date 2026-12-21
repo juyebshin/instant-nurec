@@ -128,12 +128,19 @@ class KelvinStaticLayer(KelvinLayer):
         - densities:            Density of each Gaussian                                           [n_gaussians, 1]
         - semantic_class:       Per-Gaussian semantic class ID (see KelvinSemanticClass)            [n_gaussians, 1] uint8, optional
         - normals:              Per-Gaussian world-space surface normal (unit vector)              [n_gaussians, 3], optional
+        - source_origins:       Per-Gaussian world-space origin of the ray (camera) that made it   [n_gaussians, 3], optional
+                                (proximity render and render_local only; voxelize drops it)
+        - presence:             Per-Gaussian presence opacity of a presence-split head             [n_gaussians, 1], optional
+                                (``KelvinDPTDecoderConfig.presence_split``: whether the copy covers its own viewpoint;
+                                ``densities`` stays the composite opacity; voxelize drops it)
     """
 
     positions: torch.Tensor
     densities: torch.Tensor
     semantic_class: torch.Tensor | None = None
     normals: torch.Tensor | None = None
+    source_origins: torch.Tensor | None = None
+    presence: torch.Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -144,6 +151,10 @@ class KelvinStaticLayer(KelvinLayer):
             assert self.semantic_class.dtype == torch.uint8, "semantic_class must be uint8"
         if self.normals is not None:
             assert self.normals.shape == (len(self), 3), "normals must have shape (n_gaussians, 3)"
+        if self.source_origins is not None:
+            assert self.source_origins.shape == (len(self), 3), "source_origins must have shape (n_gaussians, 3)"
+        if self.presence is not None:
+            assert self.presence.shape == (len(self), 1), "presence must have shape (n_gaussians, 1)"
 
     def __repr__(self) -> str:
         return f"StaticLayer(#GS={len(self) / 1e6:.2f}M)"
@@ -153,7 +164,12 @@ class KelvinStaticLayer(KelvinLayer):
         assert (T_new := T_new.float()).shape == (4, 4), "Transform must have shape (4, 4)"
         positions = (self.positions @ T_new[:3, :3].T) + T_new[:3, 3]
         normals = self.normals @ T_new[:3, :3].T if self.normals is not None else None
-        return replace(super().rigid_transform(T_new), positions=positions, normals=normals)
+        source_origins = (
+            self.source_origins.float() @ T_new[:3, :3].T + T_new[:3, 3] if self.source_origins is not None else None
+        )
+        return replace(
+            super().rigid_transform(T_new), positions=positions, normals=normals, source_origins=source_origins
+        )
 
     def mask(self, mask: torch.Tensor) -> Self:
         return replace(
@@ -165,6 +181,8 @@ class KelvinStaticLayer(KelvinLayer):
             rgb=self.rgb[mask],
             semantic_class=self.semantic_class[mask] if self.semantic_class is not None else None,
             normals=self.normals[mask] if self.normals is not None else None,
+            source_origins=self.source_origins[mask] if self.source_origins is not None else None,
+            presence=self.presence[mask] if self.presence is not None else None,
         )
 
     @classmethod
@@ -193,11 +211,18 @@ class KelvinStaticLayer(KelvinLayer):
             )
         else:
             normals = None
+        # a missing origin cannot be filled in, so the result has origins only when every layer has them
+        has_origins = all(layer.source_origins is not None for layer in layers)
+        source_origins = torch.cat([layer.source_origins for layer in layers], dim=0) if has_origins else None
+        has_presence = all(layer.presence is not None for layer in layers)  # likewise
+        presence = torch.cat([layer.presence for layer in layers], dim=0) if has_presence else None
         return cls(
             positions=torch.cat([layer.positions for layer in layers], dim=0),
             densities=torch.cat([layer.densities for layer in layers], dim=0),
             semantic_class=semantic_class,
             normals=normals,
+            source_origins=source_origins,
+            presence=presence,
             **asdict(KelvinLayer._concatenate_base(layers)),
         )
 

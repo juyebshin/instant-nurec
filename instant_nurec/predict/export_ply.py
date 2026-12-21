@@ -69,7 +69,9 @@ class PLYExportGaussians:
             scales=scales,
             densities=densities,
             features_albedo=RGB2SH(rgb),
-            color=rgb,
+            # the PLY vertex colour must lie in [0, 1]; f_dc keeps the exact colour (outside [0, 1] after the merge's
+            # recolor_static_layer)
+            color=rgb.clamp(0.0, 1.0),
             normals=self.normals.float() if self.normals is not None else None,
             custom_attributes=custom_attributes,
         )

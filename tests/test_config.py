@@ -36,6 +36,7 @@ from instant_nurec.config_schema.dataset import (
     InstantNuRecSplitsConfig,
     NCoreInstantNuRecDatasetConfig,
     NCoreInstantNuRecCuboidTracksParamsConfig,
+    PMTIndexDatasetConfig,
 )
 from instant_nurec.config_schema.instantnurec import GaussiansInstantNuRecSystemConfig, InstantNuRecConfig
 from instant_nurec.config_schema.models import (
@@ -324,6 +325,25 @@ def test_config_rejects_point_query_profile_with_non_front_camera(tmp_path):
             )
         )
 
+
+
+@pytest.mark.parametrize("profile,n_cameras,ok", [
+    ("pq-front", 1, True), ("pq-front", 3, False),
+    ("pq-multiview", 1, True), ("pq-multiview", 3, True), ("pq-multiview", 5, True), ("pq-multiview", 2, False),
+])
+def test_point_query_profile_camera_count_on_index_logs(tmp_path, profile, n_cameras, ok):
+    """pq-multiview (this branch, 2026-12-17) takes 1 / 3 / 5 index-log cameras; pq-front stays at 1."""
+    dataset = InstantNuRecSplitsConfig(
+        predict=PMTIndexDatasetConfig(index_paths=[str(tmp_path / "log.pkl")],
+                                      camera_ids=[f"CAM_{i}" for i in range(n_cameras)])
+    )
+    kwargs = _make_config_kwargs(tmp_path, release_profile=profile, dataset=dataset,
+                                 model=KelvinModelConfig(decoder=KelvinPointQueryCADecoderConfig()))
+    if ok:
+        assert InstantNuRecConfig(**kwargs).release_profile == profile
+    else:
+        with pytest.raises(ValidationError, match="context camera"):
+            InstantNuRecConfig(**kwargs)
 
 @pytest.mark.parametrize("profile", ["pa-front", "pa-multiview"])
 def test_config_rejects_pixel_aligned_profile_with_point_query_decoder(tmp_path, profile):

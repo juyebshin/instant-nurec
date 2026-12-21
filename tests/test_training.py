@@ -213,6 +213,8 @@ def test_trainer_autologs_hparams_only_for_fresh_runs(tmp_path, monkeypatch, res
     captured = {}
 
     class FakeTrainer:
+        strategy = SimpleNamespace(root_device=torch.device("cpu"))
+
         def __init__(self, **kwargs):
             captured.update(kwargs)
 
@@ -243,6 +245,32 @@ def test_trainer_autologs_hparams_only_for_fresh_runs(tmp_path, monkeypatch, res
 
     assert captured["enable_autolog_hparams"] is expected_autolog
     assert captured["fit_ckpt_path"] == (str(checkpoint) if resume else None)
+
+
+def test_rank_device_is_set_before_the_model_is_built(tmp_path, monkeypatch):
+    calls = []
+
+    class FakeTrainer:
+        strategy = SimpleNamespace(root_device=torch.device("cuda", 1))
+
+        def __init__(self, **kwargs):
+            pass
+
+        def fit(self, *args, **kwargs):
+            calls.append("fit")
+
+    config = TrainingConfig(out_dir=tmp_path, dataset=InstantNuRecSplitsConfig(train=_dataset_config()))
+    monkeypatch.setattr(training_run_module, "Trainer", FakeTrainer)
+    monkeypatch.setattr(training_run_module, "seed_everything", lambda *args, **kwargs: None)
+    monkeypatch.setattr(training_run_module, "TrainingDataModule", lambda _config: object())
+    monkeypatch.setattr(training_run_module, "TrainingSystem", lambda _config: calls.append("build"))
+    monkeypatch.setattr(training_run_module, "make_training_logger", lambda *args: object())
+    monkeypatch.setattr(training_run_module, "make_training_callbacks", lambda *args: [])
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: calls.append(device))
+
+    training_run_module.run_training(config)
+
+    assert calls == [torch.device("cuda", 1), "build", "fit"]
 
 
 def test_training_run_id_can_be_shared_across_distributed_ranks(tmp_path, monkeypatch):

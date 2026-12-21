@@ -97,6 +97,28 @@ class TrainingLossConfig(BaseConfigSchema):
     primitive_distance_max_m: float = Field(default=300.0, gt=0)
     primitive_distance_gradient_max_m: float = Field(default=50.0, gt=0)
     render_distance_max_m: float = Field(default=50.0, gt=0)
+    # Reprojection loss on outside supervision frames (PMTIndexDatasetConfig.outside_supervision; 0 = off):
+    # rendered depth of random hit pixels, unprojected and checked against the context frames' depth labels
+    # (training/cross_window.py::outside_reprojection_loss). Hinge on inverse distance for points in front of the
+    # label in >= 2 context views (floaters in observed free space; sky = unbounded free space, only where the
+    # context has sky masks), L1 on inverse distance near labels < render_distance_max_m, nothing behind; ego /
+    # MOVABLE pixels ignored; weighted by opacity. Render pixels on a depth edge (3x3 ratio > 1.1 among hit pixels)
+    # are not sampled, which also drops road beyond ~30 m. Vote: >= 2 front views and >= 30% of front + near views
+    # (fixed). Needs outside_supervision. Not in render_phase(): off unless set.
+    outside_reprojection: float = Field(default=0.0, ge=0)
+    outside_reprojection_pixels: int = Field(default=4096, ge=1)  # random hit pixels per outside frame
+    outside_reprojection_rel_tol: float = Field(default=0.05, ge=0)
+    outside_reprojection_abs_tol_m: float = Field(default=0.5, ge=0)
+    outside_reprojection_min_opacity: float = Field(default=0.1, ge=0.1, lt=1)  # below: 1/opacity^2 gradients
+    # Per-view render loss for a presence-split head (model.decoder.presence_split; 0 = off;
+    # training/local_render.py): render_local_frames supervision frames per item are re-rendered from the static
+    # copies whose source camera is within the nearest source distance + render_local_band_m of the frame's camera,
+    # with the presence as opacity and every other Gaussian field, the dynamic layers, sky and affine detached, so
+    # only the presence learns to cover its own viewpoint. Scored by the render losses (rgb, lpips, distance,
+    # background at their weights) on pixels the composite render marks opaque (> 0.5) or labels sky.
+    render_local: float = Field(default=0.0, ge=0)
+    render_local_frames: int = Field(default=8, ge=1)
+    render_local_band_m: float = Field(default=1.5, gt=0)
 
     @classmethod
     def context_phase(cls) -> "TrainingLossConfig":
@@ -147,3 +169,14 @@ class TrainingConfig(BaseConfigSchema):
                 self.system.strategy = "ddp_find_unused_parameters_true"
         elif self.loss is None:
             self.loss = TrainingLossConfig.context_phase()
+        if self.loss.render_local > 0 and not getattr(self.model.decoder, "presence_split", False):
+            raise ValueError("loss.render_local trains the presence channel; it needs model.decoder.presence_split")
+        if self.loss.outside_reprojection > 0 and getattr(self.dataset.train, "outside_supervision", None) is None:
+            raise ValueError("loss.outside_reprojection needs dataset.train.outside_supervision (its outside frames)")
+        if self.model.decoder.name == "point-query-ca-decoder" and not (
+            "full" in self.model.init_weights_paths and self.model.init_full_keep_heads
+        ):
+            raise ValueError(
+                "a point-query decoder trains from a full point-query checkpoint with init_full_keep_heads: the DAv3 "
+                "init and the Gaussian-head reinit (training/system.py::initialize_weights) handle the dense head only"
+            )

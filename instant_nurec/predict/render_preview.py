@@ -256,20 +256,15 @@ def gaussians_at_timestamp(primitive: KelvinInstantNuRecPrimitive, timestamp_us:
 
 
 @torch.inference_mode()
-def render_composited_frame(
-    primitive: KelvinInstantNuRecPrimitive,
+def rasterize_frame(
+    static: KelvinStaticLayer,
     context: DataAndRenderingBatch,
     *,
     frame_index: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Render and composite one context frame without writing it to disk.
+    """Rasterize ``static`` for one context frame, before the sky composite and the camera ISP.
 
-    ``gsplat`` is imported lazily so the default reconstruction/PLY workflow
-    keeps its original dependency footprint. Install the ``render`` extra to
-    enable this function.
-
-    Returns the composed RGB image, foreground opacity, and sampled sky image
-    as device-resident tensors.
+    Returns the foreground RGB (H, W, 3), its opacity (H, W) and the frame's world rays (H, W, 6).
     """
 
     rendering = unpack_optional(unpack_optional(context.rendering).camera)
@@ -277,7 +272,7 @@ def render_composited_frame(
     if not 0 <= frame_index < camera_data.b:
         raise IndexError(f"frame_index {frame_index} is outside [0, {camera_data.b})")
 
-    device = primitive.device()
+    device = static.positions.device
     rays = rendering.rays[frame_index]
     height, width = rays.shape[:2]
     world_rays = rays.to(device=device, dtype=torch.float32).contiguous()
@@ -320,11 +315,6 @@ def render_composited_frame(
     world_to_camera = torch.linalg.inv(camera_to_world_start)
     world_to_camera_end = torch.linalg.inv(camera_to_world_end)
 
-    static = primitive.static_layer
-    if any(len(layer) for layer in primitive.dynamic_layers):
-        timestamps = rendering.timestamps_startend_us_cpu[frame_index]
-        midpoint_us = (int(timestamps[0]) + int(timestamps[1])) // 2
-        static = gaussians_at_timestamp(primitive, midpoint_us)
     rendered_rgb, rendered_alpha, _ = rasterization(
         means=static.positions.float(),
         quats=static.rotations.float(),
@@ -349,8 +339,33 @@ def render_composited_frame(
         viewmats_rs=(world_to_camera_end.unsqueeze(0) if rolling_shutter != global_shutter else None),
         **camera_kwargs,
     )
-    foreground = rendered_rgb[0, ..., :3]
-    opacity = rendered_alpha[0, ..., 0]
+    return rendered_rgb[0, ..., :3], rendered_alpha[0, ..., 0], world_rays
+
+
+@torch.inference_mode()
+def render_composited_frame(
+    primitive: KelvinInstantNuRecPrimitive,
+    context: DataAndRenderingBatch,
+    *,
+    frame_index: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Render and composite one context frame without writing it to disk.
+
+    ``gsplat`` is imported lazily so the default reconstruction/PLY workflow
+    keeps its original dependency footprint. Install the ``render`` extra to
+    enable this function.
+
+    Returns the composed RGB image, foreground opacity, and sampled sky image
+    as device-resident tensors.
+    """
+
+    static = primitive.static_layer
+    if any(len(layer) for layer in primitive.dynamic_layers):
+        rendering = unpack_optional(unpack_optional(context.rendering).camera)
+        timestamps = rendering.timestamps_startend_us_cpu[frame_index]
+        midpoint_us = (int(timestamps[0]) + int(timestamps[1])) // 2
+        static = gaussians_at_timestamp(primitive, midpoint_us)
+    foreground, opacity, world_rays = rasterize_frame(static, context, frame_index=frame_index)
     sky = sample_sky_cubemap(
         primitive.sky_cubemap,
         world_rays[..., 3:],

@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import math
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import cast
 
 import torch  # type: ignore
@@ -26,15 +26,41 @@ import torch  # type: ignore
 from ncore.data import ConcreteCameraModelParametersUnion  # type: ignore
 from ncore.sensors import CameraModel  # type: ignore
 from instant_nurec.config_schema.predict import PrimitiveMergeConfig
+from instant_nurec.datasets.tracks import CuboidTracks
+from instant_nurec.predict.dynamic_accumulate import accumulate_dynamic_layer, merge_cuboid_tracks
 from instant_nurec.primitives.kelvin_primitive import KelvinDynamicLayer, KelvinInstantNuRecPrimitive, KelvinStaticLayer
 from instant_nurec.utils.trajectory import merge_rig_trajectories, transform_rig_trajectories
 from instant_nurec.utils.batch import CameraFreePoseViewGeometry, DataAndRenderingBatch, DataBatch, InstantNuRecDataBatch, RenderingBatch
 from instant_nurec.utils.geometry import se3_matrix_inverse, tquat_to_se3_matrix
 from instant_nurec.utils.misc import list_of_dicts_to_singleton_dict, unpack_optional
-from instant_nurec.utils.types import RigTrajectories
+from instant_nurec.utils.types import RigTrajectories, TrackFlags
 
 
 logger = logging.getLogger(__name__)
+
+
+def parked_box_mask(
+    points: torch.Tensor, tracks: CuboidTracks, padding: torch.Tensor | None, chunk_size: int = 65536
+) -> torch.Tensor:
+    """Which ``points`` (n, 3) lie inside a parked box of ``tracks`` (a track without the DYNAMIC flag) at any of its
+    poses, the box dims grown by ``padding`` (3,) as ``CuboidTracks.point_intersection_interpolate_pose`` does."""
+    inside = torch.zeros(len(points), dtype=torch.bool, device=points.device)
+    flags = tracks.tracks_flags.to(points.device)
+    for k in ((flags & TrackFlags.DYNAMIC) == 0).nonzero().flatten().tolist():
+        start, n = (int(v) for v in tracks.tracks_packinfo[k])
+        T = tquat_to_se3_matrix(tracks.tracks_poses.data[start:start + n].to(points), unbatch=False)
+        half = tracks.cuboids_dims[k].to(points) / 2
+        if padding is not None:
+            half = half + padding.to(points) / 2
+        reach = half.norm()
+        centres = T[:, :3, 3]
+        near = ((points >= centres.min(0).values - reach) & (points <= centres.max(0).values + reach)).all(-1)
+        candidates = near.nonzero().flatten()
+        for s in range(0, len(candidates), chunk_size):
+            idx = candidates[s:s + chunk_size]
+            local = torch.einsum("mni,nij->mnj", points[idx, None, :] - centres[None], T[:, :3, :3])  # R^T (p - t)
+            inside[idx] |= (local.abs() <= half).all(-1).any(-1)
+    return inside
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -187,8 +213,17 @@ class KelvinPrimitiveMerge:
     Merge Kelvin primitives from non-overlapping chunks into a single primitive.
     """
 
-    def __init__(self, config: PrimitiveMergeConfig):
+    def __init__(
+        self,
+        config: PrimitiveMergeConfig,
+        motion_source: str = "tracks",
+        cuboids_dims_padding: torch.Tensor | None = None,
+    ):
+        """``motion_source`` is read only with ``config.accumulate_dynamic``, ``cuboids_dims_padding`` (the model's
+        track padding) with it or ``config.keep_parked_unmerged``."""
         self.config = config
+        self.motion_source = motion_source
+        self.cuboids_dims_padding = cuboids_dims_padding
 
     def _maybe_voxelize_static_layer(
         self, merged_primitive: KelvinInstantNuRecPrimitive
@@ -325,7 +360,15 @@ class KelvinPrimitiveMerge:
         merged_primitive = self.merge_processed_primitives(
             primitives_list, batch_rig_transforms, batch, own_sensor_idxs
         )
+        tracks = None
+        if (self.config.accumulate_dynamic or self.config.keep_parked_unmerged) and batch.cuboid_tracks is not None:
+            tracks = merge_cuboid_tracks(batch.cuboid_tracks, batch_rig_transforms, merged_primitive.device())
+        if self.config.accumulate_dynamic:
+            self._accumulate_dynamic(merged_primitive, batch, batch_rig_transforms, tracks)
+        parked = self._split_parked_static(merged_primitive, tracks) if self.config.keep_parked_unmerged else None
         merged_primitive = self._maybe_voxelize_static_layer(merged_primitive)
+        if parked is not None and len(parked):
+            merged_primitive.static_layer = KelvinStaticLayer.concatenate([merged_primitive.static_layer, parked])
 
         logger.info(f"Merged {len(primitives_list)} primitives into {repr(merged_primitive)}")
 
@@ -357,6 +400,59 @@ class KelvinPrimitiveMerge:
             )
 
         return merged_primitive, merged_batch
+
+    def _accumulate_dynamic(
+        self,
+        primitive: KelvinInstantNuRecPrimitive,
+        batch: InstantNuRecDataBatch,
+        batch_rig_transforms: list[torch.Tensor],
+        tracks: CuboidTracks | None,
+    ) -> None:
+        """``config.accumulate_dynamic``: the merged dynamic layer -> every box instance's Gaussians in every frame
+        of the reference camera (the first context frame's camera), in place (``predict/dynamic_accumulate.py``).
+        ``tracks``: the chunks' tracks in the merged frame (``merge_cuboid_tracks``)."""
+        if not primitive.dynamic_layers or not len(primitive.dynamic_layers[0]):
+            logger.warning("accumulate_dynamic: no dynamic Gaussians (include_dynamic off?); nothing to accumulate")
+            return
+        if tracks is None:
+            logger.warning("accumulate_dynamic: the batch has no cuboid tracks; the dynamic layer is left as it is")
+            return
+        reference = unpack_optional(batch.context[0].data.camera).meta[0].unique_sensor_idx
+        frame_times = []
+        for context in batch.context:
+            rendering = unpack_optional(unpack_optional(context.rendering).camera)
+            ray_ts = unpack_optional(rendering.rays_timestamps_us)
+            h, w = ray_ts.shape[1:3]
+            for v, meta in enumerate(unpack_optional(context.data.camera).meta):
+                if meta.unique_sensor_idx == reference:
+                    frame_times.append(ray_ts[v, h // 2, w // 2, 0])
+        # the rig's up axis (z) at the first context pose, in the merged (first chunk's) frame
+        T_rig = unpack_optional(batch.context_rig)[0].rig_trajectories[0].T_rig_worlds[0]
+        up = (batch_rig_transforms[0].to(T_rig) @ T_rig)[:3, 2]
+        primitive.dynamic_layers = [
+            accumulate_dynamic_layer(
+                primitive.dynamic_layers[0], tracks, torch.stack(frame_times), self.motion_source,
+                self.config.accumulate_voxel_size_m, self.cuboids_dims_padding, up=up,
+            )
+        ]
+
+    def _split_parked_static(
+        self, primitive: KelvinInstantNuRecPrimitive, tracks: CuboidTracks | None
+    ) -> KelvinStaticLayer | None:
+        """``config.keep_parked_unmerged``: removes the static Gaussians inside parked boxes from ``primitive``'s
+        static layer (in place) and returns them, so that the voxel merge leaves them at full resolution."""
+        if not self.config.enable_voxelization:
+            return None
+        if tracks is None:
+            logger.warning("keep_parked_unmerged: the batch has no cuboid tracks; every static Gaussian is merged")
+            return None
+        static = primitive.static_layer
+        parked = parked_box_mask(static.positions.float(), tracks, self.cuboids_dims_padding)
+        primitive.static_layer = static.mask(~parked)
+        n_boxes = int(((tracks.tracks_flags & TrackFlags.DYNAMIC) == 0).sum())
+        logger.info("keep_parked_unmerged: %d of %d static Gaussians lie in %d parked boxes and skip the voxel merge",
+                    int(parked.sum()), len(static), n_boxes)
+        return static.mask(parked)
 
     def _merge_sky_cubemaps(
         self,
@@ -411,6 +507,12 @@ class KelvinPrimitiveMerge:
 
         return ref_matrices, y_inv_matrices
 
+    @staticmethod
+    @torch.autocast(device_type="cuda", enabled=False)
+    def _color_transform_static(layer: KelvinStaticLayer, y: torch.Tensor) -> KelvinStaticLayer:
+        """``layer`` with rgb mapped by the (3, 4) affine ``y``, as ``KelvinInstantNuRecPrimitive.color_transform``."""
+        return replace(layer, rgb=layer.rgb @ y[:3, :3].T + y[:3, 3])
+
     def merge_processed_primitives(
         self,
         all_primitives: list[KelvinInstantNuRecPrimitive],
@@ -440,6 +542,9 @@ class KelvinPrimitiveMerge:
         merged_affine_matrix, y_inv_matrices = self._merge_affine_matrices([p.affine_matrix for p in all_primitives])
         for b_idx, y_inv_matrix in enumerate(y_inv_matrices):
             all_primitives[b_idx].color_transform(y_inv_matrix)
+            if self.config.recolor_static_layer:
+                # the masked copy above predates color_transform, which recolours only the input's own static layer
+                all_static_layers[b_idx] = self._color_transform_static(all_static_layers[b_idx], y_inv_matrix)
 
         merged_sky_cubemap, merged_sky_cubemap_mask = self._merge_sky_cubemaps(
             all_primitives, batch, batch_rig_transforms

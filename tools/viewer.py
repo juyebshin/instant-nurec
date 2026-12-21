@@ -17,8 +17,12 @@ drives the view along the trajectory as that camera saw it.
 
 Render modes: rgb (Gaussians over the sky, through the chosen camera's ISP affine, as the model renders), rgb
 without sky, semantic class (the PLY's ``semantic_class`` from ``--index-path`` runs; otherwise only its road / sky
-masks), depth (ray distance) and opacity. Click a context-camera frustum to look through it: the view, time and
-ISP camera snap to that frame. Moving the camera renders at a reduced size and refines once the view rests.
+masks), depth (ray distance) and opacity. With a ``--proximity-render`` export (its ``.proximity.pt`` sidecar next to
+the PLY) "rgb (proximity)" draws the CLI's proximity render through the view: the owner chunk is the one whose context
+span holds the slider time, and colour comes from the copies made nearest the view. Static layer and sky only (no
+dynamic layer, class filter or frustum occlusion); validated on the logged trajectory only, not off it.
+Click a context-camera frustum to look through it: the view, time and ISP camera snap to that frame. Moving the
+camera renders at a reduced size and refines once the view rests.
 Frames go as JPEG only; "frustums behind geometry" adds the depth PNG (~20x the JPEG) to refined frames.
 
 With ``--index <log.pkl>`` (an ``--index-path`` export with ``--include-dynamic``), "edit objects" moves, turns or
@@ -75,6 +79,7 @@ from instant_nurec.predict.render_preview import (  # noqa: E402
     _reference_ut_parameters,
     require_gsplat,
 )
+from instant_nurec.predict.proximity_render import ProximityRenderer
 from instant_nurec.primitives.kelvin_primitive import KelvinDynamicLayer, KelvinSemanticClass  # noqa: E402
 from instant_nurec.utils.cubemap import sample_sky_cubemap  # noqa: E402
 from instant_nurec.utils.gaussians.utils import C0  # noqa: E402
@@ -130,6 +135,11 @@ class Scene:
             self.sky = t(sky["sky_cubemap"]).float()
             self.affine = t(sky["affine_matrix"]).float()
             self.affine_names = [str(n) for n in sky["affine_sensor_ids"]]
+
+        # --proximity-render's sidecar: each chunk's copies tagged by source camera (static layer + sky only)
+        self.proximity = None
+        if (path := _sidecar(ply, ".proximity.pt")) is not None:
+            self.proximity = ProximityRenderer.load(path, device)
 
         self.dynamic = None
         if (path := _sidecar(ply, ".dynamic.npz")) is not None:
@@ -243,6 +253,43 @@ class Renderer:
         self._cache_key, self._cache = key, (means, quats, scales, opacities, colors)
         return self._cache
 
+    def _raster(self, means, quats, scales, opacities, colors, camera) -> tuple[torch.Tensor, torch.Tensor]:
+        c2w_t, K, w, h, rays, near = camera
+        raster = lambda config: self.rasterization(  # noqa: E731
+            means=means, quats=quats, scales=scales, opacities=opacities, colors=colors,
+            viewmats=torch.linalg.inv(c2w_t)[None], Ks=K[None], width=w, height=h,
+            near_plane=near, far_plane=torch.finfo(torch.float32).max, sh_degree=None, render_mode="RGB-d",
+            packed=False, with_ut=True, ut_params=_reference_ut_parameters(),
+            renderer_config=config, with_eval3d=True, global_z_order=False,
+            rays=rays[None], camera_model="pinhole",
+        )
+        try:
+            out, alpha, _ = raster(self.parallel_batch)
+        except RuntimeError as e:
+            # ParallelBatch (the preview renderer's) counts a tile's Gaussian batches in uint16: a view where
+            # one tile meets > ~2 M Gaussians fails. MixedBatch composites serially per tile, with no cap.
+            if "max batches per tile" not in str(e):
+                raise
+            out, alpha, _ = raster(self.mixed_batch)
+        return out, alpha
+
+    def _render_proximity(self, camera, t_us: int, affine_index: int) -> np.ndarray:
+        """The CLI's --proximity-render frame (ProximityRenderer.compose) through this camera: the owner chunk is the
+        one whose context span holds the slider time; static layer and sky only (no dynamic layer, no class filter)."""
+        c2w_t, rays = camera[0], camera[4]
+
+        def raster(layer):
+            out, alpha = self._raster(layer.positions, torch.nn.functional.normalize(layer.rotations, dim=-1),
+                                      layer.scales, layer.densities[:, 0], layer.rgb, camera)
+            return out[0, ..., :3], alpha[0, ..., 0], rays[..., 3:]
+
+        prox = self.scene.proximity
+        affine = (prox.affine_matrix[affine_index].float() if affine_index >= 0
+                  else torch.eye(3, 4, device=c2w_t.device))
+        with self.lock:
+            image, _, _ = prox.compose(raster, c2w_t[:3, 3], t_us, affine)
+        return (image.clamp(0, 1) * 255).byte().cpu().numpy()
+
     @torch.inference_mode()
     def render(self, c2w: np.ndarray, K: np.ndarray, wh: tuple[int, int], *, mode: str, t_us: int,
                affine_index: int, dynamic: bool, near: float, with_depth: bool = True,
@@ -259,24 +306,11 @@ class Renderer:
         dirs = torch.nn.functional.normalize(dirs_cam @ c2w_t[:3, :3].T, dim=-1)
         rays = torch.cat([c2w_t[:3, 3].expand(h, w, 3), dirs], -1).contiguous()
 
+        camera = (c2w_t, K, w, h, rays, near)
+        if mode == "rgb (proximity)":
+            return self._render_proximity(camera, t_us, affine_index), None
         with self.lock:
-            means, quats, scales, opacities, colors = self._gaussians(mode == "semantic", t_us, dynamic)
-            raster = lambda config: self.rasterization(  # noqa: E731
-                means=means, quats=quats, scales=scales, opacities=opacities, colors=colors,
-                viewmats=torch.linalg.inv(c2w_t)[None], Ks=K[None], width=w, height=h,
-                near_plane=near, far_plane=torch.finfo(torch.float32).max, sh_degree=None, render_mode="RGB-d",
-                packed=False, with_ut=True, ut_params=_reference_ut_parameters(),
-                renderer_config=config, with_eval3d=True, global_z_order=False,
-                rays=rays[None], camera_model="pinhole",
-            )
-            try:
-                out, alpha, _ = raster(self.parallel_batch)
-            except RuntimeError as e:
-                # ParallelBatch (the preview renderer's) counts a tile's Gaussian batches in uint16: a view where
-                # one tile meets > ~2 M Gaussians fails. MixedBatch composites serially per tile, with no cap.
-                if "max batches per tile" not in str(e):
-                    raise
-                out, alpha, _ = raster(self.mixed_batch)
+            out, alpha = self._raster(*self._gaussians(mode == "semantic", t_us, dynamic), camera)
         fg, alpha = out[0, ..., :3], alpha[0]
         distance = out[0, ..., 3:4] / alpha.clamp_min(1e-6)
         if mode == "rgb" or mode == "rgb (no sky)":
@@ -515,7 +549,10 @@ class Viewer:
         n_dynamic = 0 if scene.dynamic is None else len(scene.dynamic)
         gui.add_markdown(f"**{n_static:,}** static, **{n_dynamic:,}** dynamic Gaussians  \n"
                          f"classes from {scene.semantic_source}")
-        self.mode = gui.add_dropdown("render", ("rgb", "rgb (no sky)", "semantic", "depth", "opacity"), initial_value="rgb")
+        modes = ("rgb", "rgb (no sky)", "semantic", "depth", "opacity")
+        if scene.proximity is not None:  # --proximity-render export
+            modes = (*modes[:2], "rgb (proximity)", *modes[2:])
+        self.mode = gui.add_dropdown("render", modes, initial_value="rgb")
         self.max_res = gui.add_slider("max resolution", min=256, max=2560, step=64, initial_value=1280)
         self.preview_res = gui.add_slider("moving resolution", min=128, max=1280, step=64, initial_value=480)
         self.jpeg = gui.add_slider("jpeg quality", min=50, max=100, step=5, initial_value=85)

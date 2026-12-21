@@ -304,6 +304,26 @@ def test_main_no_merge_constructs_config_with_disabled_merge(
     assert cfg.model.track_padding_m == [1.0, 1.0, 1.0]
 
 
+
+def test_main_pq_multiview_runs_pq_weights_on_three_cameras(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """pq-multiview (this branch, 2026-12-17): the point-query decoder on pa-multiview's cameras at 784x448."""
+    from instant_nurec.config_schema.models import KelvinPointQueryCADecoderConfig
+
+    fake_run_predict = _install_runtime_stubs(monkeypatch)
+    from instant_nurec.cli import main
+    assert main(["--model", "pq-multiview", "--ncore-path", str(_make_json_path(tmp_path)), "--output-dir", "/o"]) == 0
+    cfg = fake_run_predict.call_args.args[0]
+    assert cfg.release_profile == "pq-multiview"
+    assert isinstance(cfg.model.decoder, KelvinPointQueryCADecoderConfig)
+    assert cfg.dataset.predict.context_camera_ids == [
+        "camera_front_wide_120fov", "camera_cross_left_120fov", "camera_cross_right_120fov"
+    ]
+    assert (cfg.dataset.predict.camera_subsampler.frame_width, cfg.dataset.predict.camera_subsampler.frame_height) == (
+        784, 448
+    )
+
 def test_main_propagates_track_label_source(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

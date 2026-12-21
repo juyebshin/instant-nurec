@@ -81,7 +81,15 @@ class InstantNuRecConfig(BaseConfigSchema):
                 f"{configured_decoder_kind}"
             )
         predict_dataset = self.dataset.predict
-        if profile.decoder_kind == "point-query" and predict_dataset is not None:
+        if profile.decoder_kind == "point-query" and hasattr(predict_dataset, "index_paths"):
+            # PMT index logs name their cameras per rig (CAM_F0, ...): hold the camera count only
+            if len(predict_dataset.camera_ids) not in profile.supported_camera_counts:
+                counts = ", ".join(str(count) for count in profile.supported_camera_counts)
+                raise ValueError(
+                    f"release_profile={self.release_profile!r} takes {counts} context camera(s); "
+                    f"repeat --camera-id once per camera, front first"
+                )
+        elif self.release_profile == "pq-front" and predict_dataset is not None:
             context_camera_ids = tuple(predict_dataset.context_camera_ids)
             if context_camera_ids != profile.context_camera_ids:
                 required = ", ".join(profile.context_camera_ids)

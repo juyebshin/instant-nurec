@@ -12,7 +12,7 @@ identical.
 | --- | --- | --- | --- | --- |
 | Front-camera dense model | dense DPT, one Gaussian per context pixel | yes | yes, two phases | Primary supported training path. |
 | Multiview dense model | dense DPT | yes | fixed camera/frame sets | The random 1/3/5-camera and 12/16/18-frame curriculum is not included. |
-| Point-query `noroad` / `road` | sparse cross-attention | yes | no | The full-model composition deliberately rejects the point-query decoder. |
+| Point-query `noroad` / `road` | sparse cross-attention | yes | fine-tune only (this branch) | Upstream's one-stage frozen-encoder recipe is not included. Since 2026-12-16 the full-model composition builds the point-query decoder and fine-tunes it from the released pq checkpoint (`init_full_keep_heads`); smoke-tested only. On 3 cameras (`pq-multiview`, 2026-12-17): `pmt_openscene_full_sweeps_pqmv_front3_lora_r128_outside_reproj.yaml`. |
 | TokenGS | token decoder | no | no | Not included in the public training path. |
 
 The runnable examples therefore cover the dense front-camera model. They
@@ -681,8 +681,8 @@ No known unimplemented training-step, configured-loss, calibrated-renderer, or
 mixture-sampling blocker remains for the dense DAv3 front-camera two-phase
 recipe. Keep these bounded differences visible in experiment reports:
 
-- Random varying-camera/frame curricula, point-query training, and TokenGS
-  training are not exposed. Legacy TokenGS checkpoint-key conversion is also
+- Random varying-camera/frame curricula, point-query training from scratch, and
+  TokenGS training are not exposed. Legacy TokenGS checkpoint-key conversion is also
   absent; it is not used by the DAv3 context-to-render path.
 - Cuboid loading ranges tracks from context frames only and does not implement
   the negative full-clip sentinel. With the stock 1 s extrapolation and

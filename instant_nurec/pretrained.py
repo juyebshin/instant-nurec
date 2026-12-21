@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 MODEL_REPO_ID = "nvidia/instant-nurec"
 
-ModelVariant = Literal["pa-front", "pa-multiview", "pq-front"]
+ModelVariant = Literal["pa-front", "pa-multiview", "pq-front", "pq-multiview"]
 MODEL_VARIANTS: tuple[ModelVariant, ...] = get_args(ModelVariant)
 DEFAULT_MODEL_VARIANT: ModelVariant = "pa-front"
 
@@ -89,6 +89,23 @@ MODEL_PROFILES: dict[ModelVariant, ModelProfile] = {
         n_frames_per_sample=18,
         motion_depth=1,
         supported_camera_counts=(1,),
+        decoder_kind="point-query",
+    ),
+    # This branch (2026-12-17), not a release: the pq-front weights unchanged (no weight is camera-specific: the
+    # affine token is shared and the camera token encodes pose and FoV) at pq-front's resolution, on pa-multiview's
+    # 1 / 3 / 5 cameras. The released heads saw only the front camera.
+    "pq-multiview": ModelProfile(
+        filename="pth/instant_nurec_pq_road_1.0.0.pth",
+        context_camera_ids=(
+            "camera_front_wide_120fov",
+            "camera_cross_left_120fov",
+            "camera_cross_right_120fov",
+        ),
+        frame_width=784,
+        frame_height=448,
+        n_frames_per_sample=18,
+        motion_depth=1,
+        supported_camera_counts=(1, 3, 5),
         decoder_kind="point-query",
     ),
 }

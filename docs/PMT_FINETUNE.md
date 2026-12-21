@@ -699,3 +699,275 @@ error over all outside bins: 0.063 vs 0.066 (train logs), 0.065 vs 0.065 (val lo
 **Caveats.** Single seed. Confounded against its baseline (three changes). The 10 E2 train logs are also in
 motion-4ep's training set; only the 12 val logs are held out. E2 scores the static layer only, on covered
 static pixels.
+
+## 5. Opacity ramp: proximity render and presence-selection split (2026-12-13 – 12-14)
+
+**Problem.** In a merged export, a static surface often takes its colour from a chunk's last frames, so the
+background warps when the view moves. Three-agent consensus (`outputs/merge_diag/opacity_ramp/CONSENSUS.md`): density is
+trained only through the composite of all views' copies, and the head learns to make a copy transparent when another
+view saw its surface from closer (it reads this from the pose tokens). On a forward drive that other view is a later
+frame. Two fixes were proposed: an inference-only render (`--proximity-render`) and a head change trained as a
+fine-tune (`presence_split` + `render_local`).
+
+### `--proximity-render` (validated)
+
+- **What it does.** Default off; requires `--merge`. The CLI also runs "own-last" passes: for each context view,
+  the copies come from the pass whose context ends at that view (17 extra prefix passes per chunk). Each frame is
+  composited in bands by the distance from the copy's source camera to the render camera: nearest + 1.5 m, then
+  ≤ 5 m, then ≤ 20 m. Where the owner chunk's single-pass opacity is ≤ 0.5, the single-pass render is kept. Writes
+  `<seq>.proximity.mp4`, `proximity_images/` (with `--save-video-frames`) and the viewer sidecar `<seq>.proximity.pt`.
+  Static layer and sky only; dynamic layers are not drawn.
+- **Validation** (`outputs/merge_diag/proximity_val/`, criteria in `PREREG.md` written before any result, numbers
+  in `RESULTS.md`). Fine-tune `pmt-openscene-full-sweeps-pamv-front3-lora-r128-outside-reproj-8ep` step 2000;
+  5 OpenScene geo-val logs; CAM_F0 / L0 / R0, T = 18. Median paired per-frame PSNR difference on held-out frames
+  (colour-fitted, static layer + sky):
+
+  | criterion | rule | result [frames] |
+  | --- | --- | --- |
+  | C1 proximity − single pass, moving, frames 3–8 of a chunk | ≥ +0.8 dB | **+1.34** [156] |
+  | C2 proximity − merged export, moving, all positions | ≥ +1.5 dB | **+2.14** [455] |
+  | C3 proximity − single pass, stopped | ≥ −0.3 dB | **−0.12** [150] |
+  | C4 released `.pth`, default flags, before vs after the change | unchanged | same Gaussian count, positions ≤ 3e-5 m, video mean \|d\| 0.000 u8 |
+
+  Per log, C1 ranges from +0.64 (00451, mostly slow chunks) to +2.06 dB, and C3 is −0.31 dB on 01416. The gain
+  grows with chunk travel.
+- **Caveats.** Single seed, one checkpoint, 5 logs. Not measured: released weights, other rigs, off-trajectory
+  views. The own-last copies come from 1–17-frame passes, which are out of distribution: the opacity_ramp harness
+  measured +1 to +26 % depth error at 20–60 m. The render picks copies per viewpoint, so the PLY itself does not
+  improve.
+- **Viewer.** `tools/viewer.py` shows an "rgb (proximity)" render mode when `<seq>.proximity.pt` sits next to the
+  PLY. The sidecar is 2.9 GB on 02778 (6 chunks; base and own-last copies, fp32 positions). The viewer loads it at
+  start and holds it as float32 in host RAM: about 4 GB or more, even if the mode is never used. It stores each chunk's
+  copies in the PLY's frame. The owner chunk is the one whose context span holds the time slider. The CLI and the
+  viewer share one compositing method (`ProximityRenderer.compose`). After the refactor, CLI frames are identical to
+  those from before it (496 frames, mean |d| 0.000 u8). At 3 CAM_F0 context cameras of 02778, the viewer's
+  proximity render matches the CLI's PNGs at 42.9–48.7 dB (reference: viewer "rgb" vs CLI render, 50.3–50.4 dB).
+  Off-trajectory views are not validated.
+
+### `presence_split` + `render_local` (implemented, smoke only, not trained)
+
+- **What it changes.** `model.decoder.presence_split` (default off) adds a 9th row to the Gaussian head: a
+  selection logit `s`, zero-initialised. With `a` the released opacity logit:
+  - the composite opacity is `sigmoid(a.detach() + s + shift)`;
+  - the presence is `sigmoid(a + shift)`.
+
+  At step 0 both equal the source model's opacity exactly. `loss.render_local` (default 0) trains the presence.
+  For up to `render_local_frames` (8) of the window's own supervision frames (never outside frames), it renders the
+  copies whose source camera is within nearest + `render_local_band_m` (1.5 m) of the frame. Every field except
+  presence is detached. Pixels are gated to where the composite is opaque (> 0.5) or sky. A frame left with no
+  scored rgb pixel is skipped, and the term is skipped when no frame is left. A config with `render_local > 0` and
+  no split raises at validation.
+  - **The split holds at the head only.** At the head, `render_local` reaches only `a` and the composite only `s`.
+    The two rows share the head's trunk and the encoder, and `a` sits inside the composite logit, so `render_local`
+    also moves the composite. Measured: the 24-step runs with `render_local` 1.0 and 0 are identical at step 0 and
+    differ at step 1 (composite rgb loss 0.0080199 vs 0.0080165).
+  - Initialising from a checkpoint with an 8-row head (`init_full_keep_heads`) appends the zero row.
+  - `run_inference.py --checkpoint` detects a 9-row head.
+  - With presence available, `--proximity-render` uses the presence copies in place of the own-last passes: one
+    pass per chunk, no prefix passes. The copies come from the layer before the export prune and are pruned by
+    presence, since the export prune drops copies by the composite opacity, which are the ones presence keeps.
+- **Verified.**
+  - Unit tests (`tests/test_presence_split.py`, `tests/test_local_render.py`).
+  - The released `.pth` still loads with `strict=True` with presence None.
+  - A 9-row checkpoint loads strict; at step 0 its presence equals its densities on 7.2 M static Gaussians.
+  - Smoke from the step-2000 fine-tune (`pmt_openscene_presence_split_smoke{,_resume}.yaml`, one GPU, memory
+    fraction 0.4), re-run after the review fixes: 1 step, `last.ckpt`, resume 1 step from that run's step-1
+    checkpoint; all 23 train terms finite; `render_local` 1.34 and 1.62 (outside supervision on). The re-run's resume
+    used `outputs/merge_diag/presence_split/smoke_fix_resume.yaml`, which is the `_resume` config pointed at the
+    re-run's step-1 checkpoint. The repo's `_resume` config resumes the run named `pmt-openscene-presence-split-smoke`.
+  - Timing not resolved. 24 steps at batch 1, 18 frames, on a shared GPU took 6:17 with `render_local` 1.0 and 6:24
+    with 0. These are total wall times, including validation and warm-up, with 2 loader workers on a shared host. The
+    run without the loss was the slower one, and the limiter was not identified.
+  - CLI `--proximity-render` on a presence-split checkpoint (02778): exit 0, 0 own-last passes.
+  - CLI `--proximity-render` on the step-2000 fine-tune with the selection bias set to −3, so composite ≠ presence
+    (`outputs/merge_diag/presence_split/e2e_presence_s_minus3.log`): exit 0, 0 own-last passes. On each of the 6
+    chunks, presence keeps 5.0–5.6 M of 7.0–7.5 M copies, where the composite prune would keep 3.9–4.5 M.
+  - Released `.pth`, default flags, after the fixes: same Gaussian count, positions ≤ 3.1e-5 m, dynamic and cameras
+    exact, video mean |d| 0.000 u8 (`proximity_val/compare_contract_after3.txt`).
+- **Not done.** No training run, so no quality result. Prepared and **not launched** (the GPU budget is the user's
+  call): `pmt_openscene_presence_split_arm.yaml` (`render_local` 1.0) and `..._control.yaml` (0). They differ only
+  in `render_local` and `run_name`. Each is 500 steps from the step-2000 fine-tune on the recipe's data, 4 GPUs ×
+  batch 2. Per-GPU memory at batch 2 with the loss on, measured 2026-12-14 on one GPU (`probe_b2_arm.yaml`, 8 steps):
+  peak 84.0 GiB allocated, 85.7 GiB in nvidia-smi; DDP adds its buckets for 120 M trainable params. It does not fit
+  next to the jobs sharing GPUs 1–3 that day (78–88 GB free). 141 s/step on a shared GPU.
+- **Proposed validation.** Re-run the `proximity_val` harness (same 5 logs, `PREREG.md` criteria). Compare arm vs
+  control with presence copies in place of the own-last passes: C1–C3 relative to own-last, and the own-last depth
+  error. Because `render_local` also moves the composite (above), composite non-regression is a gate. The proposed
+  rule is arm `val/psnr` and E2 not worse than the control by more than 0.1 dB; the user fixes the threshold before
+  launch. The arm's `val/loss` includes `render_local`, so compare `val/psnr`, not `val/loss`; checkpoint selection
+  already monitors `val/psnr`.
+- **Architect review (2026-12-14).** It found two bugs that every check above missed: each check used a checkpoint
+  with `s ≈ 0`, where composite and presence are the same number.
+  - The presence copies were pruned by the composite opacity. Now they are pruned by presence. Covered by a unit
+    test with `s ≠ 0`, and by the CLI on a checkpoint with `s = −3` (below).
+  - `render_local` could be NaN on an outside frame with no kept pixel. Now it uses inside frames only and skips
+    empty frames, with a unit test of the skip.
+
+  The training step has no finite-loss guard of its own.
+
+## 6. OpenScene depth labels re-fitted to accumulated LiDAR, unsupported or conflicting pixels masked (2026-12-17)
+
+**Problem.** The OpenScene MoGe-3 labels are a per-image affine of MoGe-3 fitted to the frame's own LiDAR. They read
+short beyond 40 m and disagree across cameras and frames, which shows up as merge ghosting. Measurements are in the
+gitignored `outputs/merge_diag/label_consistency/RESULTS.md` (11 train runs, CAM_F0 / L0 / R0).
+
+**Built** (`tools/index_export/field_depth.py`, `scripts/index/export_openscene_field.sh`; the method, its evaluation
+and the threshold are in the tool's docstring):
+- Each keyframe label is re-fitted to the LiDAR of keyframes i ± 6 (± 3 s). Movers are removed by their track boxes,
+  and the own sweep is added unfiltered, so objects present now still occlude. MOVABLE pixels use the own sweep alone.
+- The fit is a per-image log-quadratic curve plus a smoothed residual field.
+- Pixels where the LiDAR support (blend) is below 0.9 are written as 0 (unknown), and so are sky pixels and values
+  outside [1, 150] m. Every depth loss already ignores 0, as the Instant NuRec recipe does for pixels its accumulated
+  LiDAR misses.
+- v3 (2026-12-18, user direction: judge a label against the measurement, not against the other estimate) adds two
+  masks, both written as 0:
+  - **Conflict with the LiDAR** above 0.15 (`--max-conflict`). Per pixel it is the mean |log(z_j / F_j)| of the fit
+    returns averaged into it, with the fit's own kernel; F_j is the field at the return's own pixel. It catches
+    mixed-depth regions: see-over at near objects, glass, foliage and part of the halos. 0.15 is about 10× the
+    near-range median.
+  - **A per-image quality filter** (`--quality-filter`): images flagged `use_lidar_proj_depth` are written all 0.
+    The frames stay in the index, so sampling is unchanged. v3 used DVGT's flags under its `openscene_moge3`
+    thresholds (11.7 % of images). v4 (2026-12-18, user choice) keeps a subset of them: raw MoGe-3 vs own LiDAR abs
+    rel ≤ 0.2448 and δ ≥ 0.6986, `roe_align` scale in [0.812, 1.2319], LiDAR count ≥ 3184. It drops DVGT's shift,
+    valid-ratio and uv-std criteria: on 1,809 sampled images the field labels' conflict with the LiDAR does not rise
+    with them, and the frames they alone reject look like passing ones. `tools/index_export/quality_filter.py`
+    writes the flags from DVGT's per-image scores (`--dvgt` reproduces DVGT's own flags, 0 of 1,084,408 differ) to
+    `data/moge3/meta/moge_pred_filter_parquet/openscene_lvpgh_field.parquet`; provenance in
+    `tools/moge_labels/README.md`, and each pickle records the thresholds (`depth_labels.quality_filter_meta`).
+- The one consumer that reads 0 differently is the outside-supervision observed-space check
+  (`cross_window.py::observed_space_mask`): it counts a 0 pixel as seen, as it does sky.
+
+**Why mask.** Where LiDAR reaches, the re-fit wins against a held-out sweep: the bias at 80–150 m drops from −19 % to
+−5 %. Where it does not, the re-fit is no better than the original and less consistent. Those are the tops of far
+buildings and trees above the LiDAR's top beam: 22 % of label pixels at 80–150 m have support below 0.1. Pixels with
+support of 0.9 or more are more consistent than the original on every median. The 0.5–0.9 band is not: at 80–150 m it
+is twice as inconsistent for the same camera, with heavy tails.
+
+**Defect found and fixed before release.** The first full export fitted static pixels to the accumulated LiDAR alone.
+It saw through objects present now that the segmentation does not call MOVABLE, such as an LED billboard truck
+labelled OTHERS, because their track boxes remove them from the accumulated sweeps. The check (41 runs) holds out half
+of each image's own sweep. It counts kept static-class labels under 10 m that lie beyond 1.5× a held-out return:
+
+| labels | share beyond 1.5× |
+|---|---|
+| original | 0.84 % |
+| first export | 2.83 % |
+| with the own sweep added unfiltered | 0.78 % |
+
+With the own sweep added, the share is lowest in every range bin. Caveat: in the fixed variant the held-out half is
+interleaved with points used in the fit, so part of that improvement is by construction. The labels were re-exported
+with the fix.
+
+**Data.**
+- Trees:
+  - `data/index/geo/openscene_sweeps_field/train` (443 runs);
+  - `.../openscene_sweeps_field_T18/train` (the 407 runs of `openscene_sweeps_T18`, as symlinks);
+  - labels under `data/moge3/field_depth/openscene/`.
+- Coverage: 284,850 front3 keyframe images, 0 errors, 0 unfit.
+- Only CAM_F0 / L0 / R0 carry depth there. The other cameras have `depth = None`, so a config on this index must stay
+  on the front 3.
+- Each pickle records a `depth_labels` provenance dict. The labels derive from the MoGe-3 labels and OpenScene LiDAR,
+  so they carry both sets of terms.
+
+Masked share of label pixels on the 407 runs (v4), by stage in the order applied, binned by the original label's
+depth:
+
+| stage | all | 1–10 m | 10–20 | 20–40 | 40–80 | 80–150 |
+|---|---|---|---|---|---|---|
+| support < 0.9, z outside [1, 150] m | 4.9 % | 1.3 % | 1.6 % | 4.3 % | 10.4 % | 48.6 % |
+| then conflict > 0.15 | 7.5 % | 4.3 % | 5.1 % | 9.3 % | 18.5 % | 17.5 % |
+| then image quality filter | 7.7 % | 9.0 % | 7.1 % | 7.5 % | 6.5 % | 2.3 % |
+| **total** | **20.1 %** | 14.6 % | 13.9 % | 21.1 % | 35.4 % | 68.5 % |
+
+The filter fails 9.3 % of the images (26,448 of 283,548; v3 with DVGT's flags: 33,309, 11.7 %, total 21.8 %). Per
+run, the kept share has a median of 78.5 % and a minimum of 32.6 %; 5 of 407 runs keep less than half. The support and
+conflict stages are identical to v3 on every run, and no image fails that passed v3.
+
+**Checks.**
+- Codec round trip: zeros preserved, max |log ratio| 3.9e-5.
+- Decoded label counts equal the exporter's counts.
+- No pixel gains a label the original lacked, and every non-depth index field is unchanged.
+- The linted exporter reproduces the shipped PNGs byte for byte (one run, 33 files).
+- `PMTIndexDataset` with the field config on the real T18 tree: 2035 samples, context (54, 280, 504, 1), finite. On 3
+  runs × 2 samples, rgb, flags and semantics are identical to the original index, and only the depth differs
+  (re-checked on v3 and v4).
+- v3 and v4: on 12 keyframes, a recomputation with the exporter's functions equals the exported PNG
+  (`final_figs.py`, below).
+
+**Known artifacts (visual check, 8 keyframes).** The figures are in the gitignored
+`outputs/merge_diag/label_consistency/vis_field/`. The labels inherit three LiDAR artifacts, which a held-out-LiDAR
+score cannot see:
+- **See-over at near objects:** a parked pickup's edge goes from 3.0 to 6.6 m.
+- **Foreground halos:** the background beside poles and trunks is pulled nearer, 24.5 to 9.0 m.
+- **Through glass and foliage gaps:** windows and canopy are pushed farther, about 1.6–2×.
+
+On 41 runs, field and original disagree by more than 1.5× on 2.0–5.2 % of kept pixels in each range bin under 40 m.
+There MoGe-3 is accurate, so these are most likely artifacts. Beyond 40 m the large changes include genuine
+corrections.
+
+**After the v3 / v4 masks (12 keyframes, 2026-12-18).** The figures are in the gitignored
+`outputs/merge_diag/label_consistency/final_figs/` (v3) and `final_figs_v4/` (`index.html`): 8 earlier keyframes and
+4 random ones, each masked pixel coloured by its reason.
+- Removed: the billboard frame, whole, by the scale criterion (v3 and v4); the pickup's see-over band; foliage; most
+  of the stop-sign and bike-rack halos; far facades where MoGe-3 and the LiDAR disagree.
+- Still kept with a wrong field:
+  - pole and trunk halos where only the pole's returns reach: the wall beside the pole is pulled nearer by up to 0.4
+    in log. Conflict cannot see LiDAR that is wrong in the same way throughout;
+  - vehicle edges, which bleed both ways (MOVABLE pixels fit the own sweep alone);
+  - the OTHERS-labelled part of a fixed ego-vehicle blob at the bottom of L0 / R0, ~0.1–0.2 % of the image, which
+    takes the road depth behind it.
+- DVGT's filter (v3) also dropped frames whose labels look fine: 02778 F0 failed valid ratio by 0.4 point with abs
+  rel 0.103, and 00149 L0 failed uv std by 0.7. v4 keeps both (90.1 % and 90.2 % of their label pixels); the other
+  10 keyframes are unchanged.
+
+No fix for the remaining halos and edges is built.
+
+**Not done.** No training. `pmt_openscene_full_sweeps_pamv_front3_lora_r128_outside_reproj_field.yaml` is the
+reproj full-data run with one change, the train index. Val stays on the original labels. It is prepared and **not
+launched**: the GPU budget is the user's call. Judge it against the reproj run at the same step on E2, the merge
+diagnostic and label-free geometry, not on val depth losses.
+`pmt_openscene_full_sweeps_pqmv_front3_lora_r128_outside_reproj_field.yaml` makes the same one change to the
+pq-multiview run (`...-pqmv-front3-lora-r128-outside-reproj-8ep`); also not launched. Smoke (2026-12-20, one GPU, log
+00885 from the field tree): a T = 4 scratch variant of `pmt_openscene_pqmv_lora_r128_reproj_field_smoke.yaml`, since
+the GPUs were shared with evaluations. 3 steps + resume for 3: exit 0, saves and resumes, all 22 train columns finite,
+with 2 all-0 images in one of the 3 samples. Smoke only, no eval. The full-size (T = 18) smoke was not run.
+`pmt_openscene_full_sweeps_pqfront_lora_r128_outside_reproj_field.yaml` (2026-12-20) makes it to the pq-front run
+(`...-pqfront-lora-r128-outside-reproj-8ep`). It validates and loads (2035 samples; on 4 of them rgb and flags equal
+the original index and 5.4–10.8 % of label pixels are masked). The user trained it (run
+`pmt-openscene-full-sweeps-pqfront-lora-r128-outside-reproj-field-8ep`, 4 GPUs, 2026-12-20 18:19 to 12-21 07:16,
+2000 steps, step 2000 saved; val/psnr 22.13 vs 22.21, val on the original labels). Evaluated 2026-12-21 at step 2000
+against the reproj run's step 2000 with its 2026-12-17 protocols and outputs (`outputs/merge_diag/run_pqfront_field.sh`;
+no inference code changed in between; repo at `ae26cb8` plus uncommitted changes):
+- E2 (22 logs, CAM_F0, T = 18; `outputs/e2/cmp_` / `perlog_pqfront-full-reproj-2000_T18__pqfront-full-reproj-field-2000_T18.json`):
+  level. Val outside 23.05 → 23.10 dB (+0.05, 95 % CI over logs [−0.12, +0.21], 5/12 logs up), val inside +0.18
+  [−0.05, +0.40] (7/12); train outside −0.06 [−0.27, +0.12] (3/10), train inside +0.11 [−0.13, +0.38] (6/10). E2 depth
+  \|rel\| is scored against the original MoGe labels, so it cannot credit the new ones: val level (0.045 → 0.046),
+  train +0.015 (0/10 logs lower), the fine-tune moved away from the labels it no longer trains on.
+- Merge diagnostic (logs 00885 / 01008 train, 02778 val; `outputs/merge_diag/pqfront-full-reproj-field-2000_T18`):
+  merged scene (m5vox, raw) 19.85 → 20.09 / 17.46 → 18.18 / 19.11 → 20.26 dB (+0.23 / +0.72 / +1.14, frame-bootstrap
+  CIs exclude 0); single pass +0.24 / +0.40 / +0.75; merge gap (single − m5vox) 0.97 → 0.97 / 1.21 → 0.89 /
+  1.86 → 1.47. The reproj fine-tune had widened the gap over released pq-front (0.71 / 1.09 / 1.58); on 01008 and
+  02778 the field run brings it below the released gap, on 00885 not. Three logs, single seed.
+- Merged exports with CAM_F0 videos (10 overfit10 logs, box-track motion, 20M Gaussians):
+  `outputs/predict/openscene-full-pqfront-reproj-field-2000`. Side by side with the original-label export
+  (`outputs/merge_diag/field_vs_orig_videos/index.html`, `field_vs_orig_videos.py`: camera | original | field, 10 Hz):
+  PSNR vs the camera image +0.11 to +1.25 dB on all 10 logs (field ahead on 59–100 % of frames; all pixels, train
+  logs). Far landmarks the original model smears (a tower, billboards) render whole; sky-coloured halos around far
+  objects and streaky texture at the image edges remain (the streaks in both).
+- Depth vs LiDAR (2026-12-21; `tools/e2_extrap.py` with the new default-off `E2_LIDAR=1`, E2's own numbers reproduce
+  to 1e-5 dB; `outputs/e2/run_lidar_pqfront.sh`, pooled by `outputs/e2/cmp_lidar.py` into
+  `outputs/e2/cmplidar_pqfront-full-reproj-2000_T18-lidar__pqfront-full-reproj-field-2000_T18-lidar.json`): E2's
+  rendered depth vs each target keyframe's own LiDAR sweep (static points, see-through dropped), same rows and pixels
+  for all arms. Val logs (never in the field fit), median |rel|, original → field: inside 0.044 → 0.051 (+0.007, CI
+  over logs [+0.002, +0.013], 3/12 logs lower); by range 0–10 m 0.028 → 0.033, 10–20 m 0.037 → 0.047, 20–40 m
+  0.059 → 0.070, 40–80 m level, 80+ m 0.25 → 0.21 (CI spans 0). Outside +0.005 [−0.000, +0.013]. The field model
+  renders shorter: bias at 20–40 m −2.7 % → −5.3 % (inside), −1.9 % → −5.7 % (outside). Train logs: level inside
+  overall, better beyond 40 m (80+ m 0.175 → 0.082, 9/10 logs), worse at 10–40 m outside. Released pq-front reads
+  0.30–0.34 (its ×0.57 scale error). The original label on the same pixels: 0.011–0.038 under 40 m.
+- Cause, measured on the labels (`outputs/e2/label_vs_lidar.py`, the 10 train logs, CAM_F0 keyframes, static pixels,
+  own sweep): the v4 field labels are short at 10–80 m, bias −1.5 % (10–20 m), −3.1 % (20–40 m), −3.0 % (40–80 m),
+  with |rel| a little worse than the original labels under 40 m (0.0215 vs 0.0194 at 10–20 m, 0.0378 vs 0.0332 at
+  20–40 m), and much better beyond 40 m (0.042 vs 0.087 at 40–80 m, 0.045 vs 0.130 at 80+ m). The own sweep is in
+  the field fit, so this is not even held out. The model's extra short bias matches the label bias. The 2026-12-16
+  refit study already saw −1 to −2 % at 10–40 m held out; its guess, that the z-buffer of accumulated sweeps keeps the
+  nearest return, is still unchecked. Not fixed.

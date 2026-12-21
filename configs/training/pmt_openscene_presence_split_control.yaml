@@ -1,0 +1,142 @@
+# Option 3 (presence-selection-split, outputs/merge_diag/opacity_ramp/CONSENSUS.md), control (render_local 0).
+# The arm (pmt_openscene_presence_split_arm.yaml) and the control (..._control.yaml) differ only in
+# loss.render_local and run_name. Both start from the step-2000 fine-tune with a zero selection row, so
+# step 0 renders as that model; 500 steps on the recipe's data, 4 GPUs x batch 2. Prepared, NOT launched
+# (GPU budget is the user's call). Peak per GPU at batch 2 with render_local on (1-GPU probe, 2026-12-14,
+# outputs/merge_diag/presence_split/probe_b2_arm.log): 84.0 GiB allocated, 85.7 GiB in nvidia-smi, + DDP buckets.
+# Full data (2026-12-11): pmt_openscene_overfit10_sweeps_pamv_front3_lora_r128_outside_reproj.yaml (run
+# pmt-openscene-overfit10-sweeps-pamv-front3-lora-r128-outside-reproj, step 2000) on the whole geo-train split instead of
+# the 10 overfit10 runs. Changes, all from the data swap:
+#   train index = openscene_sweeps_T18/train: symlinks to the 407 of 443 geo-train sweeps runs with >= 18 depth
+#     keyframes (as pmt_openscene_motion_sweeps_lora_lr10_outside_T18.yaml; the 36 shorter runs cannot form an
+#     18-frame window and the loader would resample them silently). The 10 overfit10 runs are among the 407;
+#   n_samples_per_sequence 200 -> 5 and limit_train_batches 250 so the schedule is unchanged: 407 x 5 = 2035 samples
+#     per epoch, of which 250 steps x 4 GPUs x batch 2 = 2000 are used (a different random 35 skipped each epoch);
+#     8 epochs = 2000 steps, so warmup 200, the cosine length, post_processing start 2000 (= never) and the
+#     500-step checkpoints are the reproj run's.
+# Everything else is the reproj run's: 3 cameras, T = 18, LoRA rank 128 at 10x lr, outside_supervision,
+# outside_reprojection 0.1, lr, seed 38, val (307 geo-val runs, T = 8, 50 batches). Each run is now seen ~40 times
+# instead of 1600, so this measures the loss without the overfit10 memorisation.
+# There is no full-data twin without the reprojection loss yet; that is the one-variable baseline for this run.
+#
+# ---- pmt_openscene_overfit10_sweeps_pamv_front3_lora_r128_outside_reproj.yaml header ----
+# pa-multiview front3 + reprojection (2026-12-09): pmt_openscene_overfit10_sweeps_pamv_front3_lora_r128_outside.yaml (run
+# pmt-openscene-overfit10-sweeps-pamv-front3-lora-r128-outside-8ep, finished 2026-12-09 18:18, step 2000) plus the
+# reprojection loss on the outside frames (loss.outside_reprojection: 0.1, as arm B2-R,
+# pmt_openscene_overfit10_sweeps_frozen4_outside_reproj.yaml; training/cross_window.py::outside_reprojection_loss):
+# rendered depth of 4096 random hit pixels per outside frame, unprojected and checked against the context frames' depth
+# labels (hinge on inverse distance in front of the label, L1 near it, nothing behind; ego / MOVABLE ignored).
+# Nothing else differs: same 3 cameras, T = 18, 10 runs, LoRA rank 128 at 10x lr, outside_supervision, 4 GPUs x
+# batch 2, lr, warmup, 8 epochs = 2000 steps, seed 38 and val. One variable against the -8ep run: judge on E2
+# (tools/e2_extrap.py: outside-window PSNR and depth |rel|) and the merge diagnostic against it, same checkpoint step.
+# Peak memory: the loss adds one depth render per outside frame (2 per camera); the front3 probe measured without it,
+# so check the first steps' memory (or run the probe config with this loss) before the 4-GPU launch.
+#
+# ---- pmt_openscene_overfit10_sweeps_pamv_front3_lora_r128_outside.yaml header ----
+# pa-multiview on the 3 front cameras, overfit10 runs (2026-12-08): the twin of
+# pmt_openscene_overfit10_sweeps_pafront_lora_r128_outside.yaml with the released multiview model
+# (instant_nurec_pa_multiview_1.1.0.pth) in its 3-camera contract: CAM_F0, CAM_L0, CAM_R0 (front, front-left,
+# front-right; the profile's front_wide / cross_left / cross_right) at 504x280, T = 18. Every other setting is the
+# pa-front config's: stem + ViT blocks 0-3 frozen, blocks 4-11 base frozen with LoRA rank 128 / alpha 128 at 10x lr;
+# outside_supervision (2 depthless sweep frames per camera 0.25-2.5 s before / after the window); the 10 sweeps-index
+# runs; context frames + 1 in-window + 2 outside supervision frames per camera at the context resolution; 4 GPUs x
+# batch 2, lr 5.7e-5, warmup 200, 8 epochs = 2000 steps; post_processing start 2000 (= never); no reprojection loss.
+# Val: openscene/val (307 runs) on the 3 cameras at 504x280, T = 8, 50 batches; not comparable with the 8-camera
+# overfit10 arms' val/psnr nor with pa-front's.
+# Against the 8-camera multiview overfit10 arms it is confounded (camera set, T, length). The baseline is the
+# released pa-multiview zero-shot on the same 3 cameras, on E2 (tools/e2_extrap.py) and the merge diagnostic.
+# Peak memory and s/step: 1-GPU probe, pmt_openscene_overfit10_sweeps_pamv_front3_lora_r128_outside_probe.yaml.
+seed: 38
+out_dir: checkpoints/training     # relative to the repo root (scripts/train.sh cds there)
+phase: render
+reference_profile: full-model-front-v1
+
+logger:
+  name: csv
+  run_name: pmt-openscene-presence-split-control
+
+_sampling: &sampling
+  camera_subsampler: {frame_width: 504, frame_height: 280}   # pa-multiview contract
+  n_frames_per_sample: 18              # pa-multiview contract; val overrides to 8
+  frame_gap_us: 500000
+  semantic_remap: {5: 3, 6: 3, 7: 0}   # index LUT is 8-class: LANE, CROSSWALK -> ROAD; BOUNDARY -> OTHERS
+  cuboid_tracks: {}                    # on, NCore defaults: DYNAMIC if it travels > 1.5 m (or is a pedestrian /
+                                       # bicycle); boxes within +-1 s of the context span; self-boxes < 3 m skipped
+  supervision_frame_batch:
+    n_frames_per_camera: 1
+    prepend_timestamps_us: 100000
+    append_timestamps_us: 100000
+    sample_strategy: random
+    camera_subsampler: {frame_width: 504, frame_height: 280}
+    include_context_frames: true
+_openscene_cams: &openscene_cams [CAM_F0, CAM_L0, CAM_R0]   # pa-multiview 3-camera contract: front + front-left / -right
+
+dataset:
+  train:
+    <<: *sampling
+    index_paths: [/home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps_T18/train]   # 407 runs >= 18 keyframes
+    camera_ids: *openscene_cams
+    n_samples_per_sequence: 5      # 407 runs x 5 = 2035 samples / epoch; limit_train_batches keeps 250 steps
+    outside_supervision: {frames_per_camera: 2, offset_min_us: 250000, offset_max_us: 2500000}
+  val:
+    <<: *sampling
+    index_paths: [/home1/irteam/workspace/instant-nurec/data/index/geo/openscene/val]
+    n_frames_per_sample: 8         # all 307 val runs eligible (45 have < 18 keyframes)
+    camera_ids: *openscene_cams
+    n_samples_per_sequence: 1
+
+model:
+  freeze_encoder: false
+  encoder_frozen_blocks: 4      # stem + blocks 0-3 frozen; camera encoder trainable
+  encoder_lora: {rank: 128, alpha: 128.0, lr_scale: 10.0}   # blocks 4-11: base frozen, LoRA at 10x lr
+  init_weights_paths:
+    full: /home1/irteam/workspace/instant-nurec/checkpoints/training/pmt-openscene-full-sweeps-pamv-front3-lora-r128-outside-reproj-8ep/checkpoints/epoch=epoch=07-step=step=2000.ckpt   # the step-2000 full-data reproj fine-tune (LoRA + heads)
+  init_full_keep_heads: true     # keeps the released Gaussian, affine and motion heads
+  post_processing:
+    enabled: true
+    optimization_start_global_step: 2000   # = never (2000 steps), as in the 1000-step overfit10 arms
+  decoder:
+    name: dpt-decoder
+    n_semantic_classes: 5          # released head as is; no widening
+    presence_split: true           # 9th Gaussian-head row, zero-initialised: step 0 = the step-2000 model
+
+system:
+  max_epochs: 2                  # 500 steps from step 2000
+  train_batch_size: 2
+  val_batch_size: 2
+  train_num_workers: 16
+  val_num_workers: 4
+  precision: bf16-mixed
+  accelerator: gpu
+  devices: 4                     # DDP: launch with TORCH_NCCL_USE_COMM_NONBLOCKING=0 NCCL_COMM_BLOCKING=1
+  num_nodes: 1
+  strategy: auto
+  enable_render_global_step: 0
+  limit_train_batches: 250       # 250 steps / epoch x 8 epochs = 2000 steps, as the overfit10 reproj run
+  limit_val_batches: 50
+  log_every_n_steps: 10
+  save_every_n_train_steps: 500
+  checkpoint_monitor: val/psnr
+  checkpoint_mode: max
+  save_top_k: 2
+  optimizer:
+    lr: 5.7e-5                   # pilot's 2e-5 at batch 1, x sqrt(8) for total batch 8 (4 GPUs x 2)
+  scheduler:
+    warmup_steps: 200
+
+# As pmt_geo_av2_nusc_waymo.yaml. A render-phase loss block must list every weight (omitted ones become 0).
+loss:
+  primitive_sky_cubemap: 0.01
+  primitive_rgb: 0.1
+  primitive_distance: 1.0
+  primitive_distance_gradient: 1.0
+  primitive_semantics: 0.1
+  primitive_normal: 0.2
+  primitive_velocity: 1.0
+  rgb: 1.0
+  lpips: 0.2
+  distance: 0.1
+  background: 2.0
+  background_requires_semantics: true   # unmasked sky must not be a foreground target
+  outside_reprojection: 0.1             # the only change vs the front3 -8ep run
+  render_local: 0.0                     # per-view render loss on the presence: the A/B variable

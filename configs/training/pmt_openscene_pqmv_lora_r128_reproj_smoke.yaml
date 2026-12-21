@@ -1,0 +1,96 @@
+# SMOKE + 1-GPU PROBE of pmt_openscene_full_sweeps_pqmv_front3_lora_r128_outside_reproj.yaml (2026-12-17): the same
+# config on one log, one GPU, at the full run's per-GPU load (batch 1, T = 18, CAM_F0 / L0 / R0 at 784x448), 3 steps +
+# 1 val batch, 2 workers (shared host RAM). Checks: the point-query training composition builds on 3 cameras, the
+# pq-front weights load with init_full_keep_heads, every loss incl. outside_reprojection is finite, it saves, it resumes
+# (pmt_openscene_pqmv_lora_r128_reproj_smoke_resume.yaml); peak memory and s/step per GPU. Not a quality result.
+seed: 38
+out_dir: checkpoints/training     # relative to the repo root (scripts/train.sh cds there)
+phase: render
+reference_profile: full-model-front-v1
+
+logger:
+  name: csv
+  run_name: pmt-openscene-pqmv-lora-r128-reproj-smoke
+
+_sampling: &sampling
+  camera_subsampler: {frame_width: 784, frame_height: 448}   # pq-multiview contract (pq-front's resolution)
+  n_frames_per_sample: 18              # pq-multiview contract; val overrides to 8
+  frame_gap_us: 500000
+  semantic_remap: {5: 3, 6: 3, 7: 0}   # index LUT is 8-class: LANE, CROSSWALK -> ROAD; BOUNDARY -> OTHERS
+  cuboid_tracks: {}                    # on, NCore defaults: DYNAMIC if it travels > 1.5 m (or is a pedestrian /
+                                       # bicycle); boxes within +-1 s of the context span; self-boxes < 3 m skipped
+  supervision_frame_batch:
+    n_frames_per_camera: 1
+    prepend_timestamps_us: 100000
+    append_timestamps_us: 100000
+    sample_strategy: random
+    camera_subsampler: {frame_width: 784, frame_height: 448}
+    include_context_frames: true
+_openscene_cams: &openscene_cams [CAM_F0, CAM_L0, CAM_R0]   # pq-multiview: the front3 run's cameras
+
+dataset:
+  train:
+    <<: *sampling
+    index_paths: [/home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps/train/2021.09.14.18.43.41_veh-45_00885_00952_0-133.pkl]
+    camera_ids: *openscene_cams
+    n_samples_per_sequence: 3      # 3 steps at batch 1
+    outside_supervision: {frames_per_camera: 2, offset_min_us: 250000, offset_max_us: 2500000}
+  val:
+    <<: *sampling
+    index_paths: [/home1/irteam/workspace/instant-nurec/data/index/geo/openscene/val]
+    n_frames_per_sample: 8         # all 307 val runs eligible (45 have < 18 keyframes)
+    camera_ids: *openscene_cams
+    n_samples_per_sequence: 1
+
+model:
+  freeze_encoder: false
+  encoder_frozen_blocks: 4      # stem + blocks 0-3 frozen; camera encoder trainable
+  encoder_lora: {rank: 128, alpha: 128.0, lr_scale: 10.0}   # blocks 4-11: base frozen, LoRA at 10x lr
+  init_weights_paths:
+    full: /home1/irteam/workspace/instant-nurec/checkpoints/pth/instant_nurec_pq_road_1.0.0.pth
+  init_full_keep_heads: true     # keeps the released point-query Gaussian, affine and motion heads (required)
+  post_processing:
+    enabled: true
+    optimization_start_global_step: 2000   # = never (2000 steps), as in the 1000-step overfit10 arms
+  decoder:
+    name: point-query-ca-decoder   # released pq-front head on 3 cameras; its defaults are the released settings
+
+system:
+  max_epochs: 1
+  train_batch_size: 1            # the full run's per-GPU load
+  val_batch_size: 2
+  train_num_workers: 2
+  val_num_workers: 2
+  precision: bf16-mixed
+  accelerator: gpu
+  devices: 1
+  num_nodes: 1
+  strategy: auto
+  enable_render_global_step: 0
+  limit_train_batches: 3
+  limit_val_batches: 1
+  log_every_n_steps: 1
+  save_every_n_train_steps: 2
+  checkpoint_monitor: val/psnr
+  checkpoint_mode: max
+  save_top_k: 2
+  optimizer:
+    lr: 4.0e-5                   # the full run's
+  scheduler:
+    warmup_steps: 200
+
+# As pmt_geo_av2_nusc_waymo.yaml. A render-phase loss block must list every weight (omitted ones become 0).
+loss:
+  primitive_sky_cubemap: 0.01
+  primitive_rgb: 0.1
+  primitive_distance: 1.0
+  primitive_distance_gradient: 1.0
+  primitive_semantics: 0.1
+  primitive_normal: 0.2
+  primitive_velocity: 1.0
+  rgb: 1.0
+  lpips: 0.2
+  distance: 0.1
+  background: 2.0
+  background_requires_semantics: true   # unmasked sky must not be a foreground target
+  outside_reprojection: 0.1             # as the front3 reproj run

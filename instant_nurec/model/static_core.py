@@ -60,6 +60,7 @@ class KelvinStaticOutput:
     sky_cubemap_mask: torch.Tensor
     source_indices: torch.Tensor | None = None
     encoded_latent: KelvinMultiscaleFeaturesLatent | None = None
+    presence: torch.Tensor | None = None  # presence-split heads only (KelvinDPTDecoderConfig.presence_split)
 
 
 class KelvinStaticCore(nn.Module):
@@ -198,7 +199,9 @@ class KelvinStaticCore(nn.Module):
                 img_feats_flat, output_shape=(H, W), fusion_features=None, chunk_size=chunk_size
             )
             gs_params_tensor = rearrange(gs_params_tensor, "(B V) C H W -> B V H W C", B=B, V=V)
-            gs_scale, gs_world_quaternion, gs_opacity = gs_params_tensor.split([3, 4, 1], dim=-1)
+            gs_scale, gs_world_quaternion, gs_opacity = gs_params_tensor.split(
+                [3, 4, gs_params_tensor.shape[-1] - 7], dim=-1
+            )
             gs_distance = pred_depth / distance_to_depth_scale  # (B, V, H, W, 1)
 
             gs_scale = self.decoder.gaussian_activations.scale(gs_scale, scene_rescale=scene_rescale)
@@ -207,7 +210,10 @@ class KelvinStaticCore(nn.Module):
             ego = semantic_probs[..., self._SEMANTIC_EGO : self._SEMANTIC_EGO + 1]
             sky = semantic_probs[..., self._SEMANTIC_SKY : self._SEMANTIC_SKY + 1]
             gs_valid_mask = 1.0 - ego - sky
-            gs_opacity = self.decoder.gaussian_activations.opacity(gs_opacity) * (gs_valid_mask > 0.5).float().detach()
+            gs_valid = (gs_valid_mask > 0.5).float().detach()
+            gs_opacity, gs_presence = self.decoder.gaussian_activations.opacity_and_presence(gs_opacity)
+            gs_opacity = gs_opacity * gs_valid
+            gs_presence = gs_presence * gs_valid if gs_presence is not None else None
             gs_world_quaternion = self.decoder.gaussian_activations.rotation(gs_world_quaternion)
             gs_xyz = rays[..., :3] + rays[..., 3:] * gs_distance  # (B, V, H, W, 3)
 
@@ -251,4 +257,5 @@ class KelvinStaticCore(nn.Module):
             sky_cubemap=sky_cubemap,
             sky_cubemap_mask=sky_cubemap_mask,
             encoded_latent=encoded_latent,
+            presence=gs_presence,
         )

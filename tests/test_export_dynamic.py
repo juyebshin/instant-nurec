@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 import torch
 
-from instant_nurec.cli import main
 from instant_nurec.predict.export_dynamic import export_dynamic
 from instant_nurec.predict.render_preview import gaussians_at_timestamp
 from instant_nurec.primitives.kelvin_primitive import KelvinDynamicLayer
@@ -64,11 +63,51 @@ def test_empty_dynamic_export_is_readable(tmp_path):
         assert data['layer_0_keyframe_timestamps_us'].dtype == np.int64
 
 
-def test_point_query_dynamic_is_rejected_before_loading_data(tmp_path, capsys):
-    with pytest.raises(SystemExit) as error:
-        main(['--model', 'pq-front', '--include-dynamic', '--ncore-path', 'missing.json', '--output-dir', str(tmp_path)])
-    assert error.value.code == 2
-    assert 'requires pa-front or pa-multiview' in capsys.readouterr().err
+@pytest.mark.parametrize("source", ["learned", "tracks"])
+def test_point_query_dynamic_layer_is_the_dense_one_at_the_source_pixel(monkeypatch, source):
+    """pq-front --include-dynamic (this branch, 2026-12-17): a sparse Gaussian moves with its source pixel's learned
+    flow or track warp, at that pixel's keyframe timestamps, so its dynamic entry equals the dense model's."""
+    from unittest.mock import Mock
+
+    from instant_nurec.model import inference as inference_mod
+    from instant_nurec.utils.types import TrackFlags
+    from tests.test_inference import _fake_batch, _FakePointQueryStaticCore, _FakeStaticCore, _make_adapter
+
+    monkeypatch.setattr(inference_mod, 'to_simple_pinhole_model_parameters', lambda p: p)
+    # Movable pixel 5 is the pq fake's second Gaussian (source pixels 0, 5, 9). Flows and timestamps differ per pixel.
+    V, H, W, movable = 2, 2, 3, 5
+    flow = torch.arange(V * H * W * 3, dtype=torch.float32).reshape(1, V, H, W, 3)
+    monkeypatch.setattr(inference_mod, 'associate_points_with_cuboid_tracks',
+                        lambda **kw: torch.where(kw['points_dynamic_mask'], 0, -1).to(torch.int32))
+    monkeypatch.setattr(inference_mod, 'warp_points_with_cuboid_tracks', lambda **kw: (
+        kw['tracks_idx'] != -1, [kw['points'] + t.float() for t in kw['target_timestamps_us_list']]))
+    tracks = [SimpleNamespace(n_tracks=1, tracks_flags=torch.tensor([int(TrackFlags.DYNAMIC)]),
+                              tracks_packinfo=torch.tensor([[0, 2]], dtype=torch.int32),
+                              tracks_timestamps_us=torch.tensor([0, 1_000_000]))]
+
+    def dynamic_layer(core):
+        model = _make_adapter(core)
+        model.include_dynamic, model.motion_source = True, source
+        core.decoder.config = SimpleNamespace(dpt_chunk_size=1)
+        core.decoder.context_motion_head = Mock(return_value=(flow, 2 * flow))
+        original_forward = core.forward
+
+        def forward(*args, **kwargs):
+            output = original_forward(*args, **kwargs)
+            output.encoded_latent = object() if kwargs['retain_features'] else None
+            return output
+
+        monkeypatch.setattr(core, 'forward', forward)
+        batch = _fake_batch(V=V, H=H, W=W)
+        batch.rendering.camera.rays_timestamps_us = 1000 * torch.arange(V * H * W).reshape(V, H, W, 1)
+        return model.reconstruct([batch], tracks)[0].dynamic_layers[0]
+
+    dense = dynamic_layer(_FakeStaticCore(B=1, V=V, H=H, W=W, n_cams=V, dynamic_pixel_idx=movable))
+    sparse = dynamic_layer(_FakePointQueryStaticCore(B=1, V=V, H=H, W=W, n_cams=V, dynamic_pixel_idx=movable))
+    assert len(dense) == len(sparse) == 1
+    for name in ('keyframe_positions', 'keyframe_timestamps_us', 'rotations', 'scales', 'max_densities', 'rgb'):
+        torch.testing.assert_close(getattr(sparse, name), getattr(dense, name), rtol=0, atol=0)
+    assert (sparse.motion_time_bounds_us is None) == (source == 'learned')
 
 
 @pytest.mark.parametrize("source,track_kind", [
