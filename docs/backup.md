@@ -133,7 +133,7 @@ directory layout must match, because the pickles name every image.
 | AV2 | 1,123.7 | 675.6 | |
 | nuScenes | 502.1 | 177.9 | |
 | Waymo, converted (`waymo_ns`) | 750.5 | 306.4 | made from the 2,110 GB of tfrecords by `tools/moge_labels/run_waymo.sh`; copying it avoids the conversion |
-| OpenScene + nuPlan 10 Hz sweeps | 3,822.3 | 955.4 | 2 Hz: `../DVGT/tools/data_process/download/download_openscene.sh` (untracked in DVGT: copy it); sweeps: `scripts/data/fetch_openscene_sweeps.py --logs scripts/data/openscene_lvpgh_logs.txt` (240 logs) |
+| OpenScene + nuPlan 10 Hz sweeps | 3,822.3 | 955.4 | 2 Hz: `scripts/data/download/download_openscene.sh` (copied from DVGT); sweeps: `scripts/data/fetch_openscene_sweeps.py --logs scripts/data/openscene_lvpgh_logs.txt` (240 logs) |
 
 `docs/prepare_data.md` has the sources and what a re-export needs beyond the images. `data/ncore_demo` (2.2 GB) is one
 NCore demo clip.
