@@ -1,0 +1,86 @@
+# nuScenes-lidarseg eval classes (16) and the maps into them. Index = the 16-class space of the lidarseg challenge
+# (devkit LidarsegClassMapper.get_coarse2idx, indices 1..16, shifted by -1 here; ignore has no index).
+# raw_to_eval is the devkit's fine -> coarse merge of the 32 raw classes (nuscenes/eval/lidarseg/utils.py::get_fine2coarse,
+# nuscenes-devkit installed in the sjy-inurec env), ignore = noise, animal, debris, ... .
+# list_to_eval maps each class of class_list_v0, v1 and v2 (same names); judgement calls are commented.
+dataset: nuscenes_lidarseg
+list_version: v0, v1, v2  # same class names
+eval_classes:
+  - barrier
+  - bicycle
+  - bus
+  - car
+  - construction_vehicle
+  - motorcycle
+  - pedestrian
+  - traffic_cone
+  - trailer
+  - truck
+  - driveable_surface
+  - other_flat
+  - sidewalk
+  - terrain
+  - manmade
+  - vegetation
+raw_to_eval:
+  noise: ignore
+  human.pedestrian.adult: pedestrian
+  human.pedestrian.child: pedestrian
+  human.pedestrian.wheelchair: ignore
+  human.pedestrian.stroller: ignore
+  human.pedestrian.personal_mobility: ignore
+  human.pedestrian.police_officer: pedestrian
+  human.pedestrian.construction_worker: pedestrian
+  animal: ignore
+  vehicle.car: car
+  vehicle.motorcycle: motorcycle
+  vehicle.bicycle: bicycle
+  vehicle.bus.bendy: bus
+  vehicle.bus.rigid: bus
+  vehicle.truck: truck
+  vehicle.construction: construction_vehicle
+  vehicle.emergency.ambulance: ignore
+  vehicle.emergency.police: ignore
+  vehicle.trailer: trailer
+  movable_object.barrier: barrier
+  movable_object.trafficcone: traffic_cone
+  movable_object.pushable_pullable: ignore
+  movable_object.debris: ignore
+  static_object.bicycle_rack: ignore
+  flat.driveable_surface: driveable_surface
+  flat.sidewalk: sidewalk
+  flat.terrain: terrain
+  flat.other: other_flat
+  static.manmade: manmade
+  static.vegetation: vegetation
+  static.other: ignore
+  vehicle.ego: ignore
+list_to_eval:
+  road: driveable_surface
+  lane_marking: driveable_surface       # paint on the road
+  crosswalk_marking: driveable_surface  # paint on the road
+  curb: sidewalk                        # judgement: lidarseg has no curb class; curbs border sidewalks
+  sidewalk: sidewalk
+  parking_area: driveable_surface       # paved surface a car can drive on
+  terrain: terrain
+  vegetation: vegetation
+  building: manmade
+  wall_or_fence: manmade                # manmade: walls, guard rails, fences
+  pole: manmade                         # manmade: poles
+  traffic_sign: manmade                 # manmade: street signs
+  traffic_light: manmade                # manmade: traffic lights
+  barrier: barrier
+  traffic_cone: traffic_cone
+  car: car
+  truck: truck
+  bus: bus
+  trailer: trailer
+  construction_vehicle: construction_vehicle
+  motorcycle: motorcycle
+  bicycle: bicycle
+  pedestrian: pedestrian
+  other_vehicle: ignore                 # emergency vehicles are ignore in the 16-class merge
+  animal: ignore
+  debris: ignore
+  sky: ignore                           # no LiDAR points on sky
+  traffic_island: other_flat            # flat.other: elevated parts of traffic islands

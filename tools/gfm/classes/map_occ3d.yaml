@@ -1,0 +1,52 @@
+# Occ3D-nuScenes: 17 semantic classes (index 0..16) plus free (index 17); same class names and order as the
+# lidarseg 16 classes shifted by one, with `others` at index 0. `free` is an eval class too (sky is its only source).
+dataset: occ3d_nuscenes
+list_version: v0, v1, v2  # same class names
+eval_classes:
+  - others
+  - barrier
+  - bicycle
+  - bus
+  - car
+  - construction_vehicle
+  - motorcycle
+  - pedestrian
+  - traffic_cone
+  - trailer
+  - truck
+  - driveable_surface
+  - other_flat
+  - sidewalk
+  - terrain
+  - manmade
+  - vegetation
+  - free
+list_to_eval:
+  road: driveable_surface
+  lane_marking: driveable_surface
+  crosswalk_marking: driveable_surface
+  curb: sidewalk
+  sidewalk: sidewalk
+  parking_area: driveable_surface
+  terrain: terrain
+  vegetation: vegetation
+  building: manmade
+  wall_or_fence: manmade
+  pole: manmade
+  traffic_sign: manmade
+  traffic_light: manmade
+  barrier: barrier
+  traffic_cone: traffic_cone
+  car: car
+  truck: truck
+  bus: bus
+  trailer: trailer
+  construction_vehicle: construction_vehicle
+  motorcycle: motorcycle
+  bicycle: bicycle
+  pedestrian: pedestrian
+  other_vehicle: others
+  animal: others
+  debris: others
+  sky: free
+  traffic_island: other_flat

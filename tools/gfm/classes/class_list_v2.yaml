@@ -1,0 +1,42 @@
+# Class list v2 (user decision 2026-12-04, provisional): class list v1 with v0's single prompt for traffic_cone and
+# construction_vehicle. The 28 exclusive classes of class_list_v0.yaml (same names, same order, so the map_*.yaml files
+# apply unchanged); a pixel takes the class of the prompt whose instance scores highest.
+# This is not the plan v1 hierarchy (24 base classes + 4 attributes); that is G-02 / G-03 work.
+#
+# Why v0 for the two classes: on the 12 dev + eval-10 scenes (8.7 M depth-visible LiDAR points), SAM3-at-the-point IoU
+# against nuScenes-lidarseg was traffic_cone 49.1 (v0 "traffic cone") vs 40.9 (v1 "cone"), construction_vehicle 75.8
+# (v0) vs 74.9 (v1 "crane" + "construction vehicle"). The user chose from that ground-truth comparison on the dev and
+# diagnostic scenes, so eval-10 numbers on this list are not independent of the choice (plan v1 §4.2: never final).
+# Provisional: compare the prompt lists side by side again before the 99-scene run, on scenes outside the holdout.
+#
+# Prompt sources for the other classes: see class_list_v1.yaml (the user's reference, the nuScenes definitions, v0).
+version: v2
+classes:
+  - {name: road,                 prompts: ["road"]}                                  # ref
+  - {name: lane_marking,         prompts: ["lane marking", "lane line", "road arrow"]}  # ref
+  - {name: crosswalk_marking,    prompts: ["crosswalk"]}                             # ref
+  - {name: curb,                 prompts: ["curb"]}                                  # ref (ref class: sidewalk)
+  - {name: sidewalk,             prompts: ["sidewalk"]}                              # ref
+  - {name: parking_area,         prompts: ["parking area"]}                          # v0
+  - {name: terrain,              prompts: ["grass", "dirt", "gravel", "sand"]}       # ref; def: grass, soil, sand, gravel
+  - {name: vegetation,           prompts: ["tree", "bush"]}                          # ref "tree"; def "bush"
+  - {name: building,             prompts: ["building", "bridge"]}                    # ref (ref class: manmade)
+  - {name: wall_or_fence,        prompts: ["wall", "fence", "guard rail"]}           # def
+  - {name: pole,                 prompts: ["pole", "street light"]}                  # ref (ref class: manmade)
+  - {name: traffic_sign,         prompts: ["traffic sign", "road sign", "billboard"]}  # ref (ref class: manmade)
+  - {name: traffic_light,        prompts: ["traffic light"]}                         # ref (ref class: manmade)
+  - {name: barrier,              prompts: ["barrier", "barricade"]}                  # ref
+  - {name: traffic_cone,         prompts: ["traffic cone"]}                          # v0 (user decision 2026-12-04)
+  - {name: car,                  prompts: ["car"]}                                   # ref
+  - {name: truck,                prompts: ["truck"]}                                 # ref
+  - {name: bus,                  prompts: ["bus"]}                                   # ref
+  - {name: trailer,              prompts: ["trailer"]}                               # ref
+  - {name: construction_vehicle, prompts: ["construction vehicle"]}                  # v0 (user decision 2026-12-04)
+  - {name: motorcycle,           prompts: ["motorcycle", "motorcyclist"]}            # ref; def: rider is in the box
+  - {name: bicycle,              prompts: ["bicycle", "bicyclist"]}                  # ref; def: rider is in the box
+  - {name: pedestrian,           prompts: ["person", "pedestrian"]}                  # ref
+  - {name: other_vehicle,        prompts: ["other vehicle"]}                         # v0
+  - {name: animal,               prompts: ["animal"]}                                # v0
+  - {name: debris,               prompts: ["debris", "ashbin"]}                      # v0 "debris"; ref "ashbin" (see above)
+  - {name: sky,                  prompts: ["sky"]}                                   # ref
+  - {name: traffic_island,       prompts: ["traffic island"]}                        # v0 (other_flat source)

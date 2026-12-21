@@ -1,0 +1,36 @@
+# Class list v0 for the Gaussian FM plan (section 6 of the plan, edited in G-02).
+# Index in this list = channel in sem.png / sem_logits. At most 31 classes (channel 31 is reserved by the lifter).
+# `prompt` is the SAM3 text prompt used verbatim by tools/gfm/sam3_cache.py.
+# Edits against the plan's starting list (27 phrases), made without looking at SAM3 output:
+#   - crosswalk marking: prompt is "crosswalk" (PseudoMapTrainer/sam3 prompt tests used "crosswalk" / "pedestrian crossing").
+#   - added traffic_island (28th class) so that nuScenes / Occ3D `other flat` has at least one source class.
+version: v0
+classes:
+  - {name: road,                prompt: "road"}
+  - {name: lane_marking,        prompt: "lane marking"}
+  - {name: crosswalk_marking,   prompt: "crosswalk"}
+  - {name: curb,                prompt: "curb"}
+  - {name: sidewalk,            prompt: "sidewalk"}
+  - {name: parking_area,        prompt: "parking area"}
+  - {name: terrain,             prompt: "terrain"}
+  - {name: vegetation,          prompt: "vegetation"}
+  - {name: building,            prompt: "building"}
+  - {name: wall_or_fence,       prompt: "wall or fence"}
+  - {name: pole,                prompt: "pole"}
+  - {name: traffic_sign,        prompt: "traffic sign"}
+  - {name: traffic_light,       prompt: "traffic light"}
+  - {name: barrier,             prompt: "barrier"}
+  - {name: traffic_cone,        prompt: "traffic cone"}
+  - {name: car,                 prompt: "car"}
+  - {name: truck,               prompt: "truck"}
+  - {name: bus,                 prompt: "bus"}
+  - {name: trailer,             prompt: "trailer"}
+  - {name: construction_vehicle, prompt: "construction vehicle"}
+  - {name: motorcycle,          prompt: "motorcycle"}
+  - {name: bicycle,             prompt: "bicycle"}
+  - {name: pedestrian,          prompt: "pedestrian"}
+  - {name: other_vehicle,       prompt: "other vehicle"}
+  - {name: animal,              prompt: "animal"}
+  - {name: debris,              prompt: "debris"}
+  - {name: sky,                 prompt: "sky"}
+  - {name: traffic_island,      prompt: "traffic island"}

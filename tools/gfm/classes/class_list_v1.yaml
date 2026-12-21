@@ -1,0 +1,46 @@
+# Class list v1: the 28 exclusive classes of class_list_v0.yaml (same names, same order, so the map_*.yaml files apply
+# unchanged), with several SAM3 prompts per class. A pixel takes the class of the prompt whose instance scores highest.
+# This is not the plan v1 hierarchy (24 base classes + 4 attributes); that is G-02 / G-03 work.
+#
+# Prompt sources, fixed before any v1 label was compared with ground truth (plan §4.7):
+#   ref  = the user's SAM3 prompt -> class reference (2026-12-04), mapped onto these classes.
+#   def  = nuScenes definitions: lidarseg annotator instructions (docs/instructions_lidarseg.md, Classes and Detailed
+#          Instructions) and nuScenes box classes (docs/instructions_nuscenes.md), nuscenes-devkit master, read 2026-12-04.
+#   v0   = kept from class_list_v0.yaml (the reference has no prompt for the class).
+# Departures from the reference, each from a definition:
+#   - ashbin -> debris (ref: manmade). nuScenes movable_object.debris lists trash cans; lidarseg-16 ignores debris.
+#   - construction_vehicle keeps "construction vehicle" next to the reference's "crane": the nuScenes class is
+#     vehicles designed for construction, and cranes count only if they interfere with traffic.
+#   - vegetation adds "bush" (lidarseg static.vegetation: bushes, plants, potted plants, trees).
+#   - wall_or_fence: "wall", "fence", "guard rail" (lidarseg static.manmade; the reference has no prompt for them).
+#   - road arrow -> lane_marking: no arrow class here; both are road paint and map to driveable_surface.
+version: v1
+classes:
+  - {name: road,                 prompts: ["road"]}                                  # ref
+  - {name: lane_marking,         prompts: ["lane marking", "lane line", "road arrow"]}  # ref
+  - {name: crosswalk_marking,    prompts: ["crosswalk"]}                             # ref
+  - {name: curb,                 prompts: ["curb"]}                                  # ref (ref class: sidewalk)
+  - {name: sidewalk,             prompts: ["sidewalk"]}                              # ref
+  - {name: parking_area,         prompts: ["parking area"]}                          # v0
+  - {name: terrain,              prompts: ["grass", "dirt", "gravel", "sand"]}       # ref; def: grass, soil, sand, gravel
+  - {name: vegetation,           prompts: ["tree", "bush"]}                          # ref "tree"; def "bush"
+  - {name: building,             prompts: ["building", "bridge"]}                    # ref (ref class: manmade)
+  - {name: wall_or_fence,        prompts: ["wall", "fence", "guard rail"]}           # def
+  - {name: pole,                 prompts: ["pole", "street light"]}                  # ref (ref class: manmade)
+  - {name: traffic_sign,         prompts: ["traffic sign", "road sign", "billboard"]}  # ref (ref class: manmade)
+  - {name: traffic_light,        prompts: ["traffic light"]}                         # ref (ref class: manmade)
+  - {name: barrier,              prompts: ["barrier", "barricade"]}                  # ref
+  - {name: traffic_cone,         prompts: ["cone"]}                                  # ref
+  - {name: car,                  prompts: ["car"]}                                   # ref
+  - {name: truck,                prompts: ["truck"]}                                 # ref
+  - {name: bus,                  prompts: ["bus"]}                                   # ref
+  - {name: trailer,              prompts: ["trailer"]}                               # ref
+  - {name: construction_vehicle, prompts: ["crane", "construction vehicle"]}         # ref "crane"; def / v0
+  - {name: motorcycle,           prompts: ["motorcycle", "motorcyclist"]}            # ref; def: rider is in the box
+  - {name: bicycle,              prompts: ["bicycle", "bicyclist"]}                  # ref; def: rider is in the box
+  - {name: pedestrian,           prompts: ["person", "pedestrian"]}                  # ref
+  - {name: other_vehicle,        prompts: ["other vehicle"]}                         # v0
+  - {name: animal,               prompts: ["animal"]}                                # v0
+  - {name: debris,               prompts: ["debris", "ashbin"]}                      # v0 "debris"; ref "ashbin" (see above)
+  - {name: sky,                  prompts: ["sky"]}                                   # ref
+  - {name: traffic_island,       prompts: ["traffic island"]}                        # v0 (other_flat source)
