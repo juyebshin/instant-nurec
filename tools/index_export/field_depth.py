@@ -53,6 +53,24 @@ held-out sweep has them too: see-over at near objects (a pickup's edge 3.0 -> 6.
 It cannot see a region where the LiDAR is wrong in the same way throughout (a halo holding only pole returns). Images
 that DVGT's filter fails have more conflict (12.8 vs 7.6 % of kept pixels) and are 11.7 % of the front3 keyframes.
 
+``--srnv`` (2026-12-25, default off; without it every output is as before). Against each keyframe's own sweep the
+default labels are 1.5-3 % short at 10-80 m on CAM_F0. Two causes (``outputs/merge_diag/label_consistency/short_bias/
+RESULTS.md``): the see-through filter on the accumulated LiDAR, and per-sweep pose pitch errors (median 3.9 mrad). The
+flag changes step 1 in two ways:
+  - every sweep, and each camera with its own sweep, is rotated about its ego y axis by delta = PITCH_K (road grade
+    from the rig path - pose pitch) + PITCH_C, fitted on the LiDAR-road pitch errors of the 10 E2 train logs; no LiDAR
+    fit per log;
+  - static pixels: road classes (ROAD / LANE / CROSSWALK / BOUNDARY) are not see-through tested; pixels the raw M2F
+    mask calls vegetation (Vistas v2 id 64) keep the full test; the rest are tested only where the window's nearest
+    return is nearer than 20 m. The MOVABLE path is unchanged (own sweep, full test).
+RESULTS.md "Vegetation see-through test", arm Pp+Srnv, CAM_F0 only, every other step as here, bias vs the own sweep at
+10-20 / 20-40 / 40-80 m:
+  - 10 E2 train logs: -1.5 / -3.1 / -3.0 % -> -0.6 / -1.2 / -1.3 %;
+  - 10 logs not used to design it: -0.8 / -1.7 / -2.1 % -> -0.4 / -0.7 / -0.8 %.
+  - Cost: 3-5 points fewer kept label pixels at 20 m and beyond, mostly non-vegetation mid-range pixels the conflict
+    mask then removes. On vegetation the labels stay about 1-2 % short.
+  - Not checked: CAM_L0 / R0, roll.
+
 Output: labels under ``--label-root/<index run>/<camera>/<image>.png`` (DVGT's log-encoded uint16 codec, as
 ``pmt_index.read_log_depth`` reads), and per input pickle a copy in ``--out-dir`` with ``frames[cam][k]["depth"]``
 pointing at them and a ``depth_labels`` provenance dict. Cameras not in ``--cams`` get ``depth = None``, so the copy
@@ -103,6 +121,16 @@ SIGMA_PX = 12.0  # residual field, on the 846x476 depth grid
 N_SLICES = 10
 W0 = 0.5  # support at which the residual field is half blended in
 MIN_FIT_PX = 50
+# --srnv (2026-12-25, default off): pose-only pitch correction of every sweep, and a see-through test that skips road,
+# keeps the full test on vegetation and elsewhere runs only where the window's nearest return is nearer than SRNV_NEAR_M
+ROADISH = np.zeros(256, bool)
+ROADISH[[3, 5, 6, 7]] = True  # ROAD, LANE, CROSSWALK, BOUNDARY
+VEG_ID = 64  # Mapillary Vistas v2 nature--vegetation, the raw M2F id (the 8-class LUT folds it into OTHERS)
+SRNV_NEAR_M = 20.0
+# delta = PITCH_K (road grade - pose pitch) + PITCH_C, rad: least squares on the LiDAR-road pitch errors of 1,390
+# sweeps of the 10 E2 train logs (short_bias/RESULTS.md, pitch_per_sweep.parquet)
+PITCH_K, PITCH_C = 0.5308219243382883, 0.00046982957704071215
+PITCH_GRADE_M, PITCH_GRADE_MIN_M = 15.0, 10.0  # grade over +-15 m of travelled path; none below 10 m (stopped)
 
 
 def read_pcd(path) -> np.ndarray:
@@ -142,6 +170,42 @@ def see_through(buf: np.ndarray, wh: tuple[int, int], k: int = 7, tol: float = 1
     b = buf.reshape(h, w)
     mn = minimum_filter(np.where(b > 0, b, np.inf), size=k)
     return np.where((b > 0) & (b <= mn * tol), b, 0.0).ravel()
+
+
+def see_through_near(buf: np.ndarray, wh: tuple[int, int], near_m: float, k: int = 7, tol: float = 1.1) -> np.ndarray:
+    """``see_through``, but a return is dropped only where its window's nearest return is nearer than ``near_m``."""
+    w, h = wh
+    b = buf.reshape(h, w)
+    mn = minimum_filter(np.where(b > 0, b, np.inf), size=k)
+    return np.where((b > 0) & ((b <= mn * tol) | (mn >= near_m)), b, 0.0).ravel()
+
+
+def pitch_deltas(index: dict, metas: dict, key_t: list[int]) -> np.ndarray:
+    """Per keyframe sweep, the pitch correction PITCH_K (grade - pitch) + PITCH_C (rad): grade = the slope of the rig
+    path's height over +-PITCH_GRADE_M of travelled distance, pitch = the sweep's navsim ``ego2global`` pitch. Where the
+    rig moved less than PITCH_GRADE_MIN_M it is interpolated over the keyframes (PITCH_C if it never moved)."""
+    P = np.asarray(index["rig"]["T_ego_world"], np.float64)
+    ts, xyz = np.asarray(index["rig"]["timestamps_us"]), P[:, :3, 3]
+    s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(xyz[:, :2], axis=0), axis=1))]
+    d = np.full(len(key_t), np.nan)
+    for j, t in enumerate(key_t):
+        i = int(np.abs(ts - t).argmin())
+        w = np.abs(s - s[i]) <= PITCH_GRADE_M
+        if np.ptp(s[w]) < PITCH_GRADE_MIN_M:
+            continue
+        grade = np.arctan(np.polyfit(s[w] - s[i], xyz[w, 2], 1)[0])
+        pitch = np.arcsin(np.asarray(metas[t]["ego2global"], np.float64)[2, 0])
+        d[j] = PITCH_K * (grade - pitch) + PITCH_C
+    ok = np.isfinite(d)
+    return np.interp(np.arange(len(key_t)), np.flatnonzero(ok), d[ok]) if ok.any() else np.full(len(key_t), PITCH_C)
+
+
+def pitch_rot(delta: float) -> np.ndarray:
+    """Rotation about the ego y axis with z' = z + delta x (small-angle exact form)."""
+    c, s = np.cos(delta), np.sin(delta)
+    R = np.eye(4)
+    R[0, 0], R[0, 2], R[2, 0], R[2, 2] = c, -s, s, c
+    return R
 
 
 def static_lidar(points: list[np.ndarray], times: list[int], tracks: dict, origin: np.ndarray) -> list[np.ndarray]:
@@ -283,7 +347,7 @@ def write_log_depth(path: Path, z: np.ndarray) -> None:
 
 
 def export_run(src: Path, out_dir: Path, label_root: Path, cams: list[str] | None, window: int,
-               min_blend: float, max_conflict: float, quality_filter: Path | None) -> dict:
+               min_blend: float, max_conflict: float, quality_filter: Path | None, srnv: bool = False) -> dict:
     with open(src, "rb") as f:
         index = pickle.load(f)
     run = src.stem
@@ -301,6 +365,15 @@ def export_run(src: Path, out_dir: Path, label_root: Path, cams: list[str] | Non
         p = read_pcd(OPENSCENE / "sensor_blobs/all_sensor_blobs" / m["lidar_path"])
         raw_pts.append(p @ L2W[:3, :3].T + (L2W[:3, 3] - origin))
     lid = static_lidar(raw_pts, key_t, index.get("tracks", {}), origin)
+    if srnv:  # every sweep rotated about its own ego frame by its pitch delta; each camera moves with its own sweep
+        dlt = pitch_deltas(index, metas, key_t)
+        M = []
+        for j, t in enumerate(key_t):
+            T = np.asarray(metas[t]["ego2global"], np.float64).copy()
+            T[:3, 3] -= origin
+            M.append(T @ pitch_rot(dlt[j]) @ np.linalg.inv(T))
+        lid = [x @ Mj[:3, :3].T + Mj[:3, 3] for Mj, x in zip(M, lid)]
+        raw_pts = [x @ Mj[:3, :3].T + Mj[:3, 3] for Mj, x in zip(M, raw_pts)]
     lut = index["semantic_lut"]
     new = copy.deepcopy(index)
     # by original label z: labelled, kept after the support mask, after the conflict mask, kept (after the image filter)
@@ -322,19 +395,32 @@ def export_run(src: Path, out_dir: Path, label_root: Path, cams: list[str] | Non
             i = key_t.index(t)
             T_wc = poses[int(np.abs(ts_rig - t).argmin())] @ T_cam_ego
             T_wc[:3, 3] -= origin
+            if srnv:
+                T_wc = M[i] @ T_wc
             L = read_log_depth(fr["depth"]).astype(np.float64)
             assert L.shape[::-1] == wh, (fr["depth"], L.shape, wh)
-            cls = lut[cv2.imread(fr["seg"], cv2.IMREAD_UNCHANGED)] if fr["seg"] else np.full(L.shape, 255, np.uint8)
+            seg = cv2.imread(fr["seg"], cv2.IMREAD_UNCHANGED) if fr["seg"] else None
+            cls = lut[seg] if fr["seg"] else np.full(L.shape, 255, np.uint8)
             if cls.shape != L.shape:  # M2F masks are on the raw image
                 cls = undistort_image(cls, cam["distortion"], K, wh, cv2.INTER_NEAREST, 255)
+            if srnv:
+                veg = (seg == VEG_ID).astype(np.uint8) if fr["seg"] else np.zeros(L.shape, np.uint8)
+                if veg.shape != L.shape:
+                    veg = undistort_image(veg, cam["distortion"], K, wh, cv2.INTER_NEAREST, 0)
+                veg = veg.ravel() > 0
             L[cls == SKY] = 0.0
             L, cls = L.ravel(), cls.ravel()
             pts = np.concatenate(lid[max(0, i - window): i + window + 1])
             movable = cls == MOVABLE
             # static pixels: accumulated static LiDAR plus the own sweep unfiltered, so an object present now (a mover
             # the segmentation calls OTHERS) hides the accumulated points behind it instead of being seen through
-            zl = np.where(movable, see_through(project(raw_pts[i], T_wc, K, wh), wh),
-                          see_through(project(np.concatenate([pts, raw_pts[i]]), T_wc, K, wh), wh))
+            if srnv:  # road untested, vegetation the full test, elsewhere only below SRNV_NEAR_M
+                b = project(np.concatenate([pts, raw_pts[i]]), T_wc, K, wh)
+                b = np.where(ROADISH[cls], b, np.where(veg, see_through(b, wh), see_through_near(b, wh, SRNV_NEAR_M)))
+                zl = np.where(movable, see_through(project(raw_pts[i], T_wc, K, wh), wh), b)
+            else:
+                zl = np.where(movable, see_through(project(raw_pts[i], T_wc, K, wh), wh),
+                              see_through(project(np.concatenate([pts, raw_pts[i]]), T_wc, K, wh), wh))
             fit = (zl > 0) & (L > 0) & (STATIC[cls] | movable)
             F, blend = fit_field(L, zl, fit, wh)
             stages = []
@@ -372,6 +458,13 @@ def export_run(src: Path, out_dir: Path, label_root: Path, cams: list[str] | Non
         "quality_filter_rule": "images with use_lidar_proj_depth in quality_filter are written all 0",
         "quality_filter_meta": quality_filter_meta(quality_filter) if quality_filter else None,
     }
+    if srnv:
+        new["depth_labels"]["srnv"] = {
+            "date": "2026-12-25", "pitch_k": PITCH_K, "pitch_c_rad": PITCH_C, "pitch_grade_m": PITCH_GRADE_M,
+            "pitch_delta_median_mrad": float(np.median(dlt) * 1e3), "see_through_skip_classes": [3, 5, 6, 7],
+            "see_through_full_vistas_ids": [VEG_ID], "see_through_near_m": SRNV_NEAR_M,
+            "evaluation": "outputs/merge_diag/label_consistency/short_bias/RESULTS.md 'Vegetation see-through test', "
+                          "arm Pp+Srnv"}
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp = out_dir / f".{src.name}.tmp"
     with open(tmp, "wb") as f:  # moved into place: an interrupted run never leaves a truncated pickle
@@ -405,6 +498,10 @@ def main():
     ap.add_argument("--quality-filter", default=None,
                     help="filter parquet (use_lidar_proj_depth per image, quality_filter.py or DVGT's); failed images "
                          "are written all 0")
+    ap.add_argument("--srnv", action="store_true",
+                    help="default off: pose-only pitch correction of every sweep, and a see-through test that skips "
+                         "road, keeps the full test on vegetation and runs elsewhere only below 20 m (see the "
+                         "module docstring)")
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--skip-existing", action="store_true", help="skip runs whose index copy exists")
     args = ap.parse_args()
@@ -415,7 +512,7 @@ def main():
         files = [f for f in files if not (out_dir / f.name).exists()]
     kw = {"out_dir": out_dir, "label_root": Path(args.label_root), "cams": args.cams.split(",") if args.cams else None,
           "window": args.window, "min_blend": args.min_blend, "max_conflict": args.max_conflict,
-          "quality_filter": Path(args.quality_filter) if args.quality_filter else None}
+          "quality_filter": Path(args.quality_filter) if args.quality_filter else None, "srnv": args.srnv}
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     print(f"{len(files)} runs, {args.jobs} jobs", flush=True)
     log = out_dir / "field_depth_log.jsonl"
