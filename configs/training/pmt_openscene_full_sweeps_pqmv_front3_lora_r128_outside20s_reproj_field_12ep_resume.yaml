@@ -1,0 +1,240 @@
+# Resume (2026-12-25) of run pmt-openscene-full-sweeps-pqmv-front3-lora-r128-outside20s-reproj-field-12ep from its
+# last.ckpt. The first launch (2026-12-24 18:23, GPUs 0-3) was preempted cleanly at 2026-12-25 13:09: last.ckpt holds
+# global step 1105 (epoch 4, batch 105 of 250), and SkipBatchSampler continues mid-epoch. No other change: same config,
+# run_id, seed and 4 GPUs (keep the GPU count for the resume).
+#
+# pq-multiview, outside 20 s, 12 epochs (2026-12-24): pmt_openscene_full_sweeps_pqmv_front3_lora_r128_outside_reproj_field.yaml
+# (run pmt-openscene-full-sweeps-pqmv-front3-lora-r128-outside-reproj-field-8ep: launched 2026-12-21, killed at step 39
+# on the user's request, no checkpoint) with the two changes the pq-front outside20s run carries against the pq-front
+# field config:
+#   - max_epochs 8 -> 12, so 250 steps / epoch x 12 = 3000 steps, as ..._pqfront_lora_r128_outside_reproj_field_12ep.yaml.
+#     The cosine ends at step 3000 (training/optim.py), so the lr equals the 8ep schedule's through the warmup (step
+#     200) and is higher later; post_processing start 2000 -> 3000 (= never).
+#   - outside_supervision.offset_max_us 2500000 -> 20000000 (20 s), as ..._pqfront_lora_r128_outside20s_reproj_field_12ep.yaml.
+# Unchanged:
+#   - cameras CAM_F0 / L0 / R0, 784x448, T = 18; batch 1 x 4 GPUs, lr 4.0e-5, warmup 200, seed 38, val;
+#   - the outside frame count (2 per camera), so memory and s/step should match the field config (full-size smoke:
+#     117.4 GiB peak per GPU at batch 1); not measured with the 20 s reach;
+#   - checkpoints every 100 steps, all kept: now 30 x 3 GB = 90 GB;
+#   - it starts again from the released pq-front weights.
+# Baseline: no pq-multiview run differs from this one in one thing. The trained pq-multiview run
+# (...-pqmv-front3-lora-r128-outside-reproj-8ep, step 2000, original labels) differs in three: labels, schedule and
+# outside reach. Against it this run is confounded. The one-variable evidence for the 20 s reach is the pq-front pair at
+# step 3000 (outputs/merge_diag/pqfront-full-reproj-outside20s-field12ep-3000_T18/RESULTS.md, single seed):
+#   - drawn-over sky excess -12 % / -7 % on 01008 / 02778, +4 % on 00885;
+#   - E2 val outside level (-0.02 dB), train outside -0.05 dB;
+#   - train/outside_kept_frac 0.62 -> 0.45.
+# Not counted for this config: outputs/merge_diag/outside_reach.py counted CAM_F0 only, so the side cameras' reach at
+# 20 s is unknown. The occlusion risk in the pq-front outside20s header (content between a far camera and the window
+# that the window did not reconstruct) applies here too.
+#
+# ---- pmt_openscene_full_sweeps_pqmv_front3_lora_r128_outside_reproj_field.yaml header ----
+# Field depth labels on pq-multiview (2026-12-20): pmt_openscene_full_sweeps_pqmv_front3_lora_r128_outside_reproj.yaml
+# (run pmt-openscene-full-sweeps-pqmv-front3-lora-r128-outside-reproj-8ep) with ONE change: the train index is
+# openscene_sweeps_field_T18/train, the same 407 runs and frames, whose CAM_F0 / L0 / R0 keyframe depth labels are
+# re-fitted to accumulated LiDAR with unsupported or conflicting pixels masked (tools/index_export/field_depth.py, v4
+# 2026-12-18; docs/PMT_FINETUNE.md §6), as pmt_openscene_full_sweeps_pamv_front3_lora_r128_outside_reproj_field.yaml
+# does for pa-multiview. Masked pixels are 0 = unknown: the context distance / gradient losses, the derived normals,
+# the render distance loss and outside_reprojection skip them; outside supervision's observed-space check counts them
+# as seen, as it does sky. Masked: support < 0.9 4.9 %, conflict > 0.15 7.5 %, image quality filter 7.7 % (9.3 % of
+# images all 0; the frames stay, so sampling is unchanged); 20.1 % in total. Only the 3 front cameras carry depth in
+# that index, so this config must stay on them.
+# Val stays on openscene/val with the original labels, so val/psnr is comparable with the -8ep run; val depth losses
+# are against the original labels. Judge against the -8ep run at the same step on E2, the merge diagnostic and
+# label-free geometry, not on val depth losses. Single seed (38, as the -8ep run).
+# Smoke on one log with these labels: pmt_openscene_pqmv_lora_r128_reproj_field_smoke.yaml (+ _resume).
+#
+# ---- pmt_openscene_full_sweeps_pqmv_front3_lora_r128_outside_reproj.yaml header ----
+# pq-multiview, full data + reprojection (2026-12-17):
+# pmt_openscene_full_sweeps_pamv_front3_lora_r128_outside_reproj.yaml (run
+# pmt-openscene-full-sweeps-pamv-front3-lora-r128-outside-reproj-8ep, step 2000) with the pq-front weights
+# (instant_nurec_pq_road_1.0.0.pth, loaded unchanged: no weight is camera-specific, the affine token is shared and the
+# camera token encodes pose and FoV) on the front3 run's cameras CAM_F0 / L0 / R0 (pretrained.py
+# MODEL_PROFILES["pq-multiview"], this branch). Changes against the front3 run:
+#   model: pq_road weights and the point-query decoder instead of pa-multiview (init_full_keep_heads, 608 tensors);
+#   context and supervision at 784x448 (pq-front's resolution) instead of 504x280;
+#   train_batch_size 2 -> 1 (one 54-view sample at 784x448 per GPU; the training system has no gradient
+#     accumulation), so total batch 8 -> 4 and lr 5.7e-5 -> 4.0e-5 (the pilot's 2e-5 at batch 1 x sqrt(4)); 2000
+#     steps as before, so 8000 samples instead of 16000.
+# Everything else is the front3 reproj run's (cameras, T = 18, data, outside supervision, outside_reprojection 0.1,
+# LoRA, seed, val on the 307 geo-val runs at T = 8, 50 batches of 2). Confounded against the front3 run (model,
+# resolution, total batch). The released pq-front heads saw only the front camera. Baseline: the zero-shot E2 arm
+# outputs/e2/pqmv-released_T18 (outputs/e2/run_one_pqmv.sh; the front3 arms' 22 logs and 3 target cameras, 2026-12-17):
+# val outside PSNR 18.20, inside 18.61 (mean over logs, all 3 cameras); depth |rel| 0.41-0.42. On CAM_F0 alone, against
+# pq-front zero-shot (pqfront-released_T18, same rows): val outside 20.39 -> 18.98, inside 21.49 -> 19.27, lower on
+# every one of the 22 logs; |rel| +0.05-0.09 (outputs/e2/perlog_pqfront-released_T18__pqmv-released_T18.json). The
+# side cameras' context frames also widen the covered mask a little (kept fraction 0.69 -> 0.70 inside, 0.45 -> 0.50).
+# Peak memory: 117.4 GiB allocated, 117.9 reserved (torch.cuda.max_memory_*) on one GPU at this run's per-GPU load
+# (batch 1, T = 18, 3 cameras at 784x448: pmt_openscene_pqmv_lora_r128_reproj_smoke.yaml, 3 steps, 2026-12-17). An H200
+# has 140 GiB. With DDP (this config on 2 GPUs, 6 steps on random geo-train scenes, 2026-12-17) the per-rank
+# footprint peaked at 121,956 / 122,122 MiB (nvidia-smi; rank 0 torch 117.2 GiB allocated), so a rank's own footprint does
+# not grow with DDP. The first 4-GPU launch (2026-12-18) OOMed on rank 0 in step 2 with 122,896 MiB free: ranks 1-3 each
+# opened a 616 MiB CUDA context on GPU 0. Fixed in training/run.py (each rank's device is set before the model is built).
+# 4-GPU check after the fix (this config, 20 steps + 2 val batches + save, 2026-12-18): exit 0, losses finite, each rank
+# on its own GPU only, peaks 122,094-122,136 MiB (torch 117.18-117.27 GiB allocated), lowest free memory 756 MiB beside
+# another job's 20 GiB. Speed there: 20 steps in 31:12 (first step included), so 2000 steps take about 50 h.
+#
+# ---- pmt_openscene_full_sweeps_pqfront_lora_r128_outside_reproj.yaml header ----
+# pq-front, full data + reprojection (2026-12-16): pmt_openscene_full_sweeps_pamv_front3_lora_r128_outside_reproj.yaml
+# (run pmt-openscene-full-sweeps-pamv-front3-lora-r128-outside-reproj-8ep, step 2000) with the released point-query
+# front model (instant_nurec_pq_road_1.0.0.pth: selective cross-attention Gaussian head; its ViT is bit-identical to
+# pa-front's, its depth / context / motion heads and affine are its own). Changes, all from the pq-front contract
+# (one front camera at 784x448, T = 18; pretrained.py MODEL_PROFILES["pq-front"]):
+#   init: pq_road weights instead of pa-multiview; init_full_keep_heads keeps the point-query head (608 tensors);
+#   decoder: point-query-ca-decoder with the released defaults (training composition since 2026-12-16:
+#     KelvinPointQueryCADecoder._decode_gaussians; the dense heads supervise as before, the sparse Gaussians split
+#     into static / dynamic layers by source pixel); the released 5-class semantic head is fixed in this decoder;
+#   cameras: CAM_F0 only, 3 -> 1;
+#   context and supervision at 784x448 instead of 504x280.
+# Everything else is the front3 reproj run's: the 407 geo-train sweeps runs with >= 18 keyframes, 5 samples per run,
+# 250 steps / epoch, 8 epochs = 2000 steps; T = 18; outside_supervision; outside_reprojection 0.1; LoRA rank 128 at
+# 10x lr on blocks 4-11 with stem + blocks 0-3 frozen (upstream trained point-query with the encoder frozen; kept as
+# the front3 run for "everything else the same"); 4 GPUs x batch 2, lr, warmup, post_processing start 2000 (= never),
+# seed 38; val on the 307 geo-val runs at T = 8, 50 batches (CAM_F0 at 784x448).
+# Confounded against the front3 run (model, camera set, resolution). The baseline is the released pq-front zero-shot on
+# CAM_F0: E2 (outputs/e2/run_one_pqfront.sh: tools/e2_extrap.py with E2_MODEL=pq-front, T = 18, --camera-id CAM_F0,
+# --include-dynamic --motion-source learned since 2026-12-17) and the merge diagnostic. E2 baseline arm
+# outputs/e2/pqfront-released_T18 (2026-12-17; the front3 arms' 22 logs, 10 overfit10 train + 12 geo-val): val
+# outside PSNR 20.39, inside 21.49 (mean over logs); depth |rel| 0.33-0.35. Released pq-front reads OpenScene CAM_F0
+# distance at x0.57 of the MoGe-3 label, as pa-front does (one T = 18 window, one log; 2026-12-16), where
+# pa-multiview's E2 depth |rel| is 0.05-0.08: the fine-tune starts from a large scale error.
+# Peak memory: 78.1 GB (78.2 on resume) on one GPU at this run's per-GPU load (batch 2, T = 18, 784x448), from
+# nvidia-smi on the 1-GPU smoke pmt_openscene_pqfront_lora_r128_reproj_smoke.yaml (3 steps, then 3 more on resume; GPU
+# shared with other jobs).
+# The 4-GPU run adds the DDP gradient buckets. s/step was not measured on a free GPU.
+#
+# ---- pmt_openscene_full_sweeps_pamv_front3_lora_r128_outside_reproj.yaml header ----
+# Full data (2026-12-11): pmt_openscene_overfit10_sweeps_pamv_front3_lora_r128_outside_reproj.yaml (run
+# pmt-openscene-overfit10-sweeps-pamv-front3-lora-r128-outside-reproj, step 2000) on the whole geo-train split instead of
+# the 10 overfit10 runs. Changes, all from the data swap:
+#   train index = openscene_sweeps_T18/train: symlinks to the 407 of 443 geo-train sweeps runs with >= 18 depth
+#     keyframes (as pmt_openscene_motion_sweeps_lora_lr10_outside_T18.yaml; the 36 shorter runs cannot form an
+#     18-frame window and the loader would resample them silently). The 10 overfit10 runs are among the 407;
+#   n_samples_per_sequence 200 -> 5 and limit_train_batches 250 so the schedule is unchanged: 407 x 5 = 2035 samples
+#     per epoch, of which 250 steps x 4 GPUs x batch 2 = 2000 are used (a different random 35 skipped each epoch);
+#     8 epochs = 2000 steps, so warmup 200, the cosine length, post_processing start 2000 (= never) and the
+#     500-step checkpoints are the reproj run's.
+# Everything else is the reproj run's: 3 cameras, T = 18, LoRA rank 128 at 10x lr, outside_supervision,
+# outside_reprojection 0.1, lr, seed 38, val (307 geo-val runs, T = 8, 50 batches). Each run is now seen ~40 times
+# instead of 1600, so this measures the loss without the overfit10 memorisation.
+# There is no full-data twin without the reprojection loss yet; that is the one-variable baseline for this run.
+#
+# ---- pmt_openscene_overfit10_sweeps_pamv_front3_lora_r128_outside_reproj.yaml header ----
+# pa-multiview front3 + reprojection (2026-12-09): pmt_openscene_overfit10_sweeps_pamv_front3_lora_r128_outside.yaml (run
+# pmt-openscene-overfit10-sweeps-pamv-front3-lora-r128-outside-8ep, finished 2026-12-09 18:18, step 2000) plus the
+# reprojection loss on the outside frames (loss.outside_reprojection: 0.1, as arm B2-R,
+# pmt_openscene_overfit10_sweeps_frozen4_outside_reproj.yaml; training/cross_window.py::outside_reprojection_loss):
+# rendered depth of 4096 random hit pixels per outside frame, unprojected and checked against the context frames' depth
+# labels (hinge on inverse distance in front of the label, L1 near it, nothing behind; ego / MOVABLE ignored).
+# Nothing else differs: same 3 cameras, T = 18, 10 runs, LoRA rank 128 at 10x lr, outside_supervision, 4 GPUs x
+# batch 2, lr, warmup, 8 epochs = 2000 steps, seed 38 and val. One variable against the -8ep run: judge on E2
+# (tools/e2_extrap.py: outside-window PSNR and depth |rel|) and the merge diagnostic against it, same checkpoint step.
+# Peak memory: the loss adds one depth render per outside frame (2 per camera); the front3 probe measured without it,
+# so check the first steps' memory (or run the probe config with this loss) before the 4-GPU launch.
+#
+# ---- pmt_openscene_overfit10_sweeps_pamv_front3_lora_r128_outside.yaml header ----
+# pa-multiview on the 3 front cameras, overfit10 runs (2026-12-08): the twin of
+# pmt_openscene_overfit10_sweeps_pafront_lora_r128_outside.yaml with the released multiview model
+# (instant_nurec_pa_multiview_1.1.0.pth) in its 3-camera contract: CAM_F0, CAM_L0, CAM_R0 (front, front-left,
+# front-right; the profile's front_wide / cross_left / cross_right) at 504x280, T = 18. Every other setting is the
+# pa-front config's: stem + ViT blocks 0-3 frozen, blocks 4-11 base frozen with LoRA rank 128 / alpha 128 at 10x lr;
+# outside_supervision (2 depthless sweep frames per camera 0.25-2.5 s before / after the window); the 10 sweeps-index
+# runs; context frames + 1 in-window + 2 outside supervision frames per camera at the context resolution; 4 GPUs x
+# batch 2, lr 5.7e-5, warmup 200, 8 epochs = 2000 steps; post_processing start 2000 (= never); no reprojection loss.
+# Val: openscene/val (307 runs) on the 3 cameras at 504x280, T = 8, 50 batches; not comparable with the 8-camera
+# overfit10 arms' val/psnr nor with pa-front's.
+# Against the 8-camera multiview overfit10 arms it is confounded (camera set, T, length). The baseline is the
+# released pa-multiview zero-shot on the same 3 cameras, on E2 (tools/e2_extrap.py) and the merge diagnostic.
+# Peak memory and s/step: 1-GPU probe, pmt_openscene_overfit10_sweeps_pamv_front3_lora_r128_outside_probe.yaml.
+seed: 38
+resume_from_checkpoint: checkpoints/training/pmt-openscene-full-sweeps-pqmv-front3-lora-r128-outside20s-reproj-field-12ep/checkpoints/last.ckpt
+out_dir: checkpoints/training     # relative to the repo root (scripts/train.sh cds there)
+phase: render
+reference_profile: full-model-front-v1
+
+logger:
+  name: csv
+  run_name: pmt-openscene-full-sweeps-pqmv-front3-lora-r128-outside20s-reproj-field
+
+_sampling: &sampling
+  camera_subsampler: {frame_width: 784, frame_height: 448}   # pq-multiview contract (pq-front's resolution)
+  n_frames_per_sample: 18              # pq-multiview contract; val overrides to 8
+  frame_gap_us: 500000
+  semantic_remap: {5: 3, 6: 3, 7: 0}   # index LUT is 8-class: LANE, CROSSWALK -> ROAD; BOUNDARY -> OTHERS
+  cuboid_tracks: {}                    # on, NCore defaults: DYNAMIC if it travels > 1.5 m (or is a pedestrian /
+                                       # bicycle); boxes within +-1 s of the context span; self-boxes < 3 m skipped
+  supervision_frame_batch:
+    n_frames_per_camera: 1
+    prepend_timestamps_us: 100000
+    append_timestamps_us: 100000
+    sample_strategy: random
+    camera_subsampler: {frame_width: 784, frame_height: 448}
+    include_context_frames: true
+_openscene_cams: &openscene_cams [CAM_F0, CAM_L0, CAM_R0]   # pq-multiview: the front3 run's cameras
+
+dataset:
+  train:
+    <<: *sampling
+    index_paths: [/home1/irteam/workspace/instant-nurec/data/index/geo/openscene_sweeps_field_T18/train]   # v4 field labels, 407 runs
+    camera_ids: *openscene_cams
+    n_samples_per_sequence: 5      # 407 runs x 5 = 2035 samples / epoch; limit_train_batches keeps 250 steps
+    outside_supervision: {frames_per_camera: 2, offset_min_us: 250000, offset_max_us: 20000000}   # was 2500000 (2.5 s)
+  val:
+    <<: *sampling
+    index_paths: [/home1/irteam/workspace/instant-nurec/data/index/geo/openscene/val]
+    n_frames_per_sample: 8         # all 307 val runs eligible (45 have < 18 keyframes)
+    camera_ids: *openscene_cams
+    n_samples_per_sequence: 1
+
+model:
+  freeze_encoder: false
+  encoder_frozen_blocks: 4      # stem + blocks 0-3 frozen; camera encoder trainable
+  encoder_lora: {rank: 128, alpha: 128.0, lr_scale: 10.0}   # blocks 4-11: base frozen, LoRA at 10x lr
+  init_weights_paths:
+    full: /home1/irteam/workspace/instant-nurec/checkpoints/pth/instant_nurec_pq_road_1.0.0.pth
+  init_full_keep_heads: true     # keeps the released point-query Gaussian, affine and motion heads (required)
+  post_processing:
+    enabled: true
+    optimization_start_global_step: 3000   # = never (3000 steps)
+  decoder:
+    name: point-query-ca-decoder   # released pq-front head on 3 cameras; its defaults are the released settings
+
+system:
+  max_epochs: 12                 # 3000 steps
+  train_batch_size: 1            # one 54-view 784x448 sample per GPU
+  val_batch_size: 2
+  train_num_workers: 16
+  val_num_workers: 4
+  precision: bf16-mixed
+  accelerator: gpu
+  devices: 4                     # DDP: launch with TORCH_NCCL_USE_COMM_NONBLOCKING=0 NCCL_COMM_BLOCKING=1
+  num_nodes: 1
+  strategy: auto
+  enable_render_global_step: 0
+  limit_train_batches: 250       # 250 steps / epoch x 12 epochs = 3000 steps
+  limit_val_batches: 50
+  log_every_n_steps: 10
+  save_every_n_train_steps: 100  # an OOM on the shared GPUs costs at most 100 steps; every file is kept (30 x 3 GB)
+  checkpoint_monitor: val/psnr
+  checkpoint_mode: max
+  save_top_k: 2
+  optimizer:
+    lr: 4.0e-5                   # pilot's 2e-5 at batch 1, x sqrt(4) for total batch 4 (4 GPUs x 1)
+  scheduler:
+    warmup_steps: 200
+
+# As pmt_geo_av2_nusc_waymo.yaml. A render-phase loss block must list every weight (omitted ones become 0).
+loss:
+  primitive_sky_cubemap: 0.01
+  primitive_rgb: 0.1
+  primitive_distance: 1.0
+  primitive_distance_gradient: 1.0
+  primitive_semantics: 0.1
+  primitive_normal: 0.2
+  primitive_velocity: 1.0
+  rgb: 1.0
+  lpips: 0.2
+  distance: 0.1
+  background: 2.0
+  background_requires_semantics: true   # unmasked sky must not be a foreground target
+  outside_reprojection: 0.1             # as the front3 reproj run
