@@ -971,3 +971,244 @@ no inference code changed in between; repo at `ae26cb8` plus uncommitted changes
   the field fit, so this is not even held out. The model's extra short bias matches the label bias. The 2026-12-16
   refit study already saw −1 to −2 % at 10–40 m held out; its guess, that the z-buffer of accumulated sweeps keeps the
   nearest return, is still unchecked. Not fixed.
+- Cause checked 2026-12-24 (`outputs/merge_diag/label_consistency/short_bias/RESULTS.md`; CPU, the same 10 logs and
+  pixels, the export rebuilt exactly). The pre-registered tests rule out nearest-of-many, an offset between sweeps,
+  the fit and the masks as the main cause:
+  - **Main cause: the see-through filter on the accumulated buffer.** It drops a return with a > 10 % nearer return
+    within 3 px. With 13 sweeps the far ground fills in, and beyond ~35 m the next rows down are already > 10 % nearer,
+    so mostly short returns survive. Without the filter the bias at 10–20 / 20–40 / 40–80 m goes from
+    −1.5 / −3.1 / −3.0 % to +0.2 / −0.4 / −0.5 %. Near OTHERS labels then turn long (+2.6 % at 0–10 m) from returns
+    seen through gaps, so the filter cannot simply go.
+  - **Contributor, found post hoc: per-sweep pose pitch.** The sweeps disagree in pitch by a median 3.9 mrad. The error
+    has either sign and follows trajectory grade minus pose pitch (r = +0.74 over 1,390 sweeps). It spreads the
+    accumulated road heights by several cm, which the filter cuts toward the short side.
+    - Rotating each sweep by its estimated pitch removes 58 / 48 / 25 % of the road bias at 10–20 / 20–40 / 40–80 m.
+    - It cuts the labels' median |rel| at every range (0.022 → 0.014 at 10–20 m). The pitch was estimated from the
+      same road returns.
+  - The own sweep shares its camera's pose at the same instant, so it is the right reference: the bias is in the
+    labels.
+  - Inference, not measured: if the pitch error is in the poses, it also affects multi-frame use of the camera poses
+    (about 2 model px).
+  - No combined fix is built.
+  - **Combined v5 recipe tested 2026-12-24** (same RESULTS.md, "v5 recipe test"; `v5_recipe.py`; CPU; rules written
+    before the run). It combines per-sweep pitch correction with a see-through test that either skips road pixels
+    (Sr) or looks only at the pixel's row and the 3 rows above (Su).
+    - Bias at 10–20 / 20–40 / 40–80 m goes from −1.5 / −3.1 / −3.0 % to −0.5 / −1.5 / −2.1 % (P+Sr; held out
+      −0.5 / −1.4 / −2.0).
+    - Median |rel| falls by about a third under 40 m. No guard fails: near long outliers, near OTHERS, 80+ m and
+      coverage all pass. The visual check shows no new halos or see-over.
+    - **No arm meets the pre-registered 1 % bar at 20–80 m.** The 40–80 m remainder is mostly OTHERS, which neither
+      see-through rule fixes. The road remainder matches the no-test level.
+    - A pose-only pitch (k · (grade − pose pitch) + c) comes close to the LiDAR-fitted one.
+    - Nothing is exported.
+  - **Near-range see-through test 2026-12-25** (same RESULTS.md, "Near-range see-through test"; `near_recipe.py`;
+    CPU; rules written before the run; post-hoc idea, so also run on 10 unseen logs). The 7×7 test runs only where
+    the window's nearest return is under 20 m, road skipped, plus the pitch fix (P+Srn).
+    - Bias at 10–20 / 20–40 / 40–80 m is −0.5 / −0.6 / −0.5 % on the 10 logs (held out −0.5 / −0.4 / −0.3). On the
+      unseen logs, with the pose-only pitch, it is −0.5 / −0.7 / −0.4 %. 80+ m goes −3.1 → −1.6 %. This is the first
+      recipe inside the 1 % bar.
+    - **The coverage rule fails.** The kept share drops 5.5–8.8 points at 20–40 m and 6.4–7.3 at 40–80 m. The lost
+      pixels are mostly vegetation and mid-range clutter. The conflict mask removes them because the fit there is
+      pulled 10–13 % long by see-through returns. The v5 labels on those pixels were poor too (median |rel| 4–10 %).
+    - Unmasked tree crowns at 20–40 m show 10–25 % farther in the visual check. The held-out arm is just over the
+      mid-range outlier guard (+0.52 against a +0.5-point limit).
+    - So no candidate is named by the rules. Whether the coverage loss is acceptable is open. Nothing is exported.
+  - **Vegetation see-through test 2026-12-25** (same RESULTS.md, "Vegetation see-through test"; `veg_recipe.py`; CPU;
+    rules written before the run). As P+Srn, but pixels the Mask2Former mask calls vegetation (Vistas id 64) keep the
+    full test (Srnv). Confirmed on 10 more logs not used before, since the idea came from the unseen set's figures.
+    - Bias at 10–20 / 20–40 / 40–80 m is −0.5 / −1.0 / −1.2 % on the 10 logs (P+Srn −0.5 / −0.6 / −0.5). On the new
+      logs, pose-only, it is −0.4 / −0.7 / −0.8 % (Srn −0.4 / −0.4 / −0.4).
+    - The coverage loss shrinks to 3.0–5.2 points at 20 m and beyond (Srn 4.6–8.5). Vegetation comes back to within
+      1.3–4.4 points of v4. On vegetation it comes back as short as before (−0.8 to −1.8 %), so the test there is
+      either-or.
+    - The remaining 3.6–5.5-point loss is on other pixels (buildings, fences, poles), which the rule cannot reach.
+    - No log comes out long by more than +0.2 % (Srn up to +1.0 %). The mid-range outlier guard passes on every set,
+      where Srn fails it on the new logs. The crown overshoot is gone in the figures.
+    - By the rules: no candidate (stage-A bias −1.02 / −1.19 % misses 1 %, and coverage fails everywhere). On the new
+      logs everything passes except coverage. Nothing is exported.
+  - **Srnv export behind a flag, 2026-12-25** (user request; same RESULTS.md, "Srnv export behind a flag").
+    - **Flag**: `field_depth.py --srnv`, default off; it is the pose-only arm Pp+Srnv. Run it with
+      `SRNV=1 scripts/index/export_openscene_field.sh`.
+    - **Trees**: `data/moge3/field_depth/openscene_srnv` and `geo/openscene_sweeps_field_srnv{,_T18}/train`. They
+      hold 443 runs (407 in T18) with 0 errors. The v4 trees are untouched.
+    - **Flag off**: identical to v4 on a checked log.
+    - **Flag on**: the kept mask matches the test arm on that log, 0 pixels differ.
+    - **`label_vs_lidar.py` on every keyframe of the stage-A and stage-C logs**:
+      - CAM_F0 bias at 10–20 / 20–40 / 40–80 m is −0.6 / −1.3 / −1.3 % and −0.4 / −0.9 / −1.1 % (v4: −1.5 / −3.1 /
+        −3.0 and −0.9 / −1.9 / −2.3).
+      - The side cameras, never tested before, are inside 1 % at 10–80 m on both sets except C R0 at 40–80 m
+        (−1.06 %).
+      - Coverage loss is 0.2–5.9 points across the three cameras.
+    - **Not a candidate** by the pre-registered rules: front-camera bias above 1 %, and the coverage rule.
+    - **Training config**: `..._pqfront_lora_r128_outside_reproj_field_srnv_12ep.yaml`. It is the 12ep field config
+      with only the index tree and run name changed, to compare against its step 3000. Launched by the user 2026-12-26
+      20:20. It got SIGTERM 2026-12-27 22:48 at step ~2343, and its last checkpoint is step 2000. The resume config
+      (2026-12-28) is `..._field_srnv_12ep_resume.yaml`. Its run id is misnamed
+      `...-pqmv-front3-...-field-srnv-12ep`; it is pq-front on CAM_F0.
+      At steps 249–1999, val/psnr is +0.07 dB on average against the 12ep run. That is within the run's own
+      eval-to-eval noise. No eval yet.
+- Cross-chunk depth disagreement (E3) and far-depth saturation (E4), orig vs field pq-front step 2000, 2026-12-21
+  (`outputs/merge_diag/xchunk_pqfront/RESULTS.md`; 4 logs, 3 of them train logs whose field labels were fitted to
+  the same LiDAR; single seed):
+  - **Field labels did not make chunks agree.** Cross-chunk relative disagreement below 160 m stayed at 2.2–6.3 %,
+    with every pooled CI spanning 0. Beyond 160 m it doubled: 11.4 → 22.8 %, CI [+5.3, +30.9], 4/4 logs.
+  - **What changed is correctness and within-chunk consistency.** Same-chunk disagreement halved at 40–160 m.
+    Predicted / true distance went from 0.82 to 0.98 at 80–120 m and from 0.41 to 0.68 at 250–400 m. The 133–160 m
+    pile-up fell from 60 % to 2 % of predictions for surfaces truly 250–400 m away. Misplacement fell 2.5–6× at
+    40–400 m.
+  - The 01698 tower is still kept from the stop chunks at about 145 m in the merge (48 → 44 px off).
+- `--proximity-render` on pq-front with a new default-off `--proximity-render-dynamic`, which draws the merged
+  dynamic layer, 2026-12-21 (`outputs/merge_diag/proximity_pqfront/RESULTS.md`; 10 train logs, CAM_F0, single seed):
+  - Videos vs the camera, against the plain merged render: +2.65 dB (orig) and +2.55 dB (field), 10/10 logs each.
+  - On moving mid frames +2.04 / +1.94 dB. Inside dynamic boxes +1.30 / +1.28 dB.
+  - Context-to-mid blink grows from 0.66 to 1.98 dB (orig), and every frame is still above plain.
+  - The proximity_val harness on 5 geo-val logs passes C1–C3 for both checkpoints: C1 +1.41 / +1.33, C2 +2.30 /
+    +2.23, C3 −0.10 / −0.07.
+  - Also fixed in `model/inference.py`: own-last passes for sparse (pq) outputs, and pq source tags now taken from
+    `source_indices`.
+- Coverage-gated merge (stage 0 of `outputs/merge_diag/REMEMSPLAT_PORT.md`, ReMemSplat's spatial memory as an
+  untrained hard mask), 2026-12-21 (`outputs/merge_diag/coverage_gate/RESULTS.md`):
+  - **Built, default off:** `PrimitiveMergeConfig.coverage_gate` and `--merge-coverage-gate`.
+  - **Negative.** Merge diagnostic on 3 logs × 2 checkpoints: gated − m5vox is −1.20 to −3.17 dB at the pre-set
+    ε_e = 0.1, and −1.0 to −3.0 dB at every threshold tried (0.05–0.3).
+  - The loss grows with chunk index. Inference: the gate never removes old copies, and ownership does.
+  - With the flag off, the stored numbers reproduce to within 1.1e-5 dB.
+- LiDAR snap test, 2026-12-21 (`outputs/merge_diag/lidar_snap/RESULTS.md`; evaluation only, diagnostic code in
+  `outputs/merge_diag/merge_compare.py`). Does putting every copy at LiDAR depth close the merge gap?
+  - Every static Gaussian whose source pixel has a field-label depth moves along its own ray onto it (80–87 % of them;
+    the labels stop at 150 m). Rendered depth error vs the reference falls on all 6 runs.
+  - Pre-registered rule: **geometry is not the lever** on both pq-front checkpoints. The full-frame merge gap closes by
+    +0.02 / +0.21 / +0.24 dB (orig) and +0.02 / +0.04 / +0.13 dB (field) on 00885 / 01008 / 02778, of 0.89–1.86 dB.
+  - Where a reference exists, the snap removes 3–47 % of the merge's excess error (about 40 % on the held-out 02778).
+    42–74 % of that excess sits on pixels without a reference (sky, beyond 150 m, unsupported), which this test does
+    not reach. Single seed, 3 logs, CAM_F0.
+  - Follow-up split of those pixels (same frames, CPU, `lidar_snap/split_noref.py`): sky is 51–58 % of the
+    no-reference excess on 00885 and 02778 and 29–32 % on 01008, where far non-sky content (no original label, or
+    masked at 80–150 m) is 41–49 %. By its pre-registered rule sky is the lever, narrowly. If one region's excess
+    vanished, the pooled gap would close by at most: sky 0.18–0.70 dB, far non-sky 0.05–0.43 dB, referenced pixels
+    0.28–0.56 dB.
+  - Sky split (`outputs/merge_diag/sky_split_pqfront/RESULTS.md`, `merge_compare.py` variant `m5vox_ownsky`: the
+    merged static layer over each frame's own chunk sky). Pre-registered rule: **Gaussians over the sky are the lever**
+    on both checkpoints. The own sky removes 12–52 % of the sky excess and closes +0.07 to +0.25 dB of the full-frame
+    gap; the averaging across chunks is the cost, not the rotations. Gaussians the merged scene draws over the single
+    chunk's sky (2–5 % of sky pixels: offset outlines of palms, poles and building edges from other chunks) carry
+    38–68 % of the sky excess, at most 0.08–0.47 dB. `--proximity-render` avoids both by design (owner chunk's sky and
+    presence); the PLY does not. Single seed, 3 logs, CAM_F0.
+  - Sky follow-up, 2026-12-22 (`outputs/merge_diag/sky_followup_pqfront/RESULTS.md`, `merge_compare.py` variants
+    `m5vox_skymerge` and `m5vox_ghost`). The user's decision: the PLY with its one `.sky.npz` is the product for
+    closed-loop simulation. Pre-registered rules:
+    - Sky: **partial**. Of the single-cubemap variants, only weighting by each chunk's unsoftened observed-sky mask
+      helps: +0.10 / +0.04 / +0.01 dB (orig), +0.11 / +0.06 / +0.01 dB (field) on 00885 / 01008 / 02778. That is
+      43–54 % of the own-sky gain where the chunks see different sky (00885, 01008) and 10–15 % on 02778, where all
+      six chunks see the same texels. It never loses. Dropping the 0.01 floor gives ≤ +0.007 dB. The rest is genuine
+      disagreement between the chunks' skies, which only a per-chunk sky looked up by viewing position (a format and
+      renderer change) removes. Not built.
+    - Ghosts: **misplaced surfaces, M8's target, but needs wider pairs**. 50–81 % of the drawn-over excess comes from
+      interior source pixels of the chunk that saw the object from closer. On 01008 and 02778, 72–77 % comes from
+      chunks two or more ahead, seen from 104–260 m. On 00885, 85 % comes from adjacent chunks, seen from about 45 m.
+      These are thin, tall structures and building edges. The current outside supervision (0.25–2.5 s outside the
+      window) never views a window from that far behind. Single seed, 3 logs, CAM_F0.
+  - Built 2026-12-22, both default off (`outputs/merge_diag/sky_carve_pqfront/RESULTS.md`):
+    - `PrimitiveMergeConfig.sky_merge_observed` / `--merge-sky-observed`: the merged cubemap averages only the
+      chunks that observed each texel. The unsoftened mask is carried as the optional
+      `KelvinInstantNuRecPrimitive.sky_cubemap_observed`, which is not exported.
+    - `PrimitiveMergeConfig.sky_carve*` / `--merge-sky-carve` (`predict/sky_carve.py`): drop a chunk's static
+      Gaussians that project onto open sky (own render opacity < 0.1 over 3 px, observed SKY) in ≥ 2 context frames
+      of other chunks.
+    - Merge diagnostic on held-out odd frames (the carve decided on even frames), pre-registered rules:
+      - the sky flag reproduces its +0.01 to +0.11 dB;
+      - carve alone is mixed: +0.28 / +0.16 dB on 02778, +0.06 / +0.05 on 01008, −0.03 / −0.045 on 00885, where
+        non-sky error grows 7 %;
+      - the loose carve is negative;
+      - both flags together meet adopt: +0.07 to +0.29 dB on all 6 runs, no loss.
+    - CLI check on one log: the flags change only the cubemap colours (7,413 texels) and drop 1.4 % of the PLY's
+      Gaussians.
+    - Tests: `tests/test_sky_merge_carve.py`. Single seed, 3 logs, CAM_F0, context frames only.
+  - Far-only carve, 2026-12-22 (`outputs/merge_diag/sky_carve_far_pqfront/RESULTS.md`): default-off
+    `PrimitiveMergeConfig.sky_carve_min_distance_m` / `--merge-sky-carve-min-distance`, under which a vote counts
+    only if the Gaussian is at least that far from the voting camera. Tested at 80 m, with pre-registered rules.
+    - **Negative.** The far-only carve alone gives −0.043 / −0.057 dB on 00885, worse than the plain carve.
+      It keeps only 48 % / 57 % of the plain carve's 02778 gain.
+    - With the sky flag it trails `--merge-sky-observed --merge-sky-carve` on all 6 runs (−0.005 to −0.145 dB).
+    - The near drops (< 80 m) were worth making, and the non-sky damage on 00885 comes from drops ≥ 80 m from the
+      deciding camera. Which Gaussians those are is not measured.
+    - Comparison sheets (methods as columns, one held-out frame per chunk; local, OpenScene images):
+      `frames/sheet.png` in each run dir of both folders, made by `outputs/merge_diag/frames_sheet.py`.
+  - **User decision 2026-12-22: sim exports use both flags.** `scripts/merge_openscene_front3.sh` now passes
+    `--merge-sky-observed --merge-sky-carve --merge-sky-carve-frame-stride 2` by default (`SKY=0` gives the
+    released merge). The CLI defaults are unchanged.
+    - New CLI flag `--merge-sky-carve-frame-stride`, so the export uses the stride the diagnostic measured.
+    - One-log export check (00885, pq-front orig step 2000, `--include-dynamic --render-video`, against
+      `outputs/predict/openscene-full-pqfront-reproj-2000`): PLY 11,578,237 → 11,533,940 Gaussians;
+      `sky_cubemap` differs on 4.6 % of texels; mask, dynamic and cameras identical; video written.
+    - Exports made before this date used the released merge.
+  - Where the carve hurts on 00885 (`outputs/merge_diag/carve_damage_00885/RESULTS.md`, CPU, saved frames):
+    - The non-sky damage is all class OTHERS in the top third of the image.
+    - It lands on real objects seen against the sky: traffic signal heads, signs and the mast arm, a street-lamp
+      head, the upper corner of a near building, and tree-crown edges, at 20–80 m or beyond the labels.
+    - Half of it sits in four frames at the intersection near the end of the log, where chunks 6–7 drop the most.
+  - Counter-vote carve, 2026-12-22 (`outputs/merge_diag/sky_carve_keep_pqfront/RESULTS.md`): default-off
+    `PrimitiveMergeConfig.sky_carve_keep_surface_votes` (CLI `--merge-sky-carve-keep-surface-votes N`). A Gaussian is
+    kept when N voting frames of other chunks render a surface at its pixel (opacity ≥ 0.5) within 10 % of its
+    distance. Tested at N = 1, the most protective setting, on the same protocol (3 logs × 2 checkpoints, held-out odd
+    frames, single seed). **Negative**:
+    - 00885: −0.025 / −0.040 dB vs m5vox, against −0.030 / −0.045 for the plain carve;
+    - 02778: it keeps only 59 / 73 % of the plain gain;
+    - with the sky flag it is +0.005 dB on 00885 and −0.05 to −0.12 dB on 02778, so sim exports keep
+      `skyobs + carve`.
+    - It saves 18 / 3 of chunk 6's ~21,000 drops: no other chunk draws a surface where chunk 6's signal heads were.
+      The surface votes save ghosts and real structure in about equal shares.
+  - Voters of chunk 6's drops on 00885, 2026-12-23 (`outputs/merge_diag/carve_voters_00885/RESULTS.md`; a diagnostic,
+    no code change): the carve recounted with every vote recorded (exactly the carve's decision, both checkpoints).
+    - **Chunk 5 casts every vote**, from ~131 m, 3.8× chunk 6's nearest frame. Chunk 7 never has these Gaussians in
+      view, and chunks 0–4 have them out of frame or behind nearer surfaces.
+    - At the voting pixels, chunk 5's model and M2F both call the pixel sky (99 / 98 %). The cubemap union plays no
+      part (0.0 / 0.4 %).
+    - Two thirds of what chunk 6 loses in its worst frame is a building corner, not thin structure. Its distance
+      matches the LiDAR-fitted label (median 1.05 / 1.01). Yet from 100 m and beyond it lands 3–9 px (1–2 m) into sky
+      beside the roofline, in chunk 6's own far frames as well. So it is not a pose offset between the chunks.
+    - Cause (2026-12-24, same RESULTS.md, CPU, post-hoc checks included): neither the corner rays nor the pose. The
+      near sweeps' LiDAR returns on that structure land in the same sky from the far frames. Far and near LiDAR agree
+      to ≤ 1 px, and the far cameras line up with LiDAR on poles and wires within 0.4 px (two-sided). The structure
+      is a glass bay set ~2 m forward of the brick façade. From ≥ 113 m (9–11.5° to the glass) the images show it at
+      sky brightness; from ~100 m it appears as glass. The copies are in place (field within 0.18 m of the returns);
+      the far views see sky there, likely reflection (not measured).
+    - The same drops gain in every held-out frame at 100–150 m (−637 / −481 summed squared error) and lose in every
+      frame at 33–90 m (+1,128 / +1,184). The carve trades far views against near views. Single seed, one log.
+  - LiDAR keep rule for the carve, 2026-12-24 (`outputs/merge_diag/sky_carve_lidar_pqfront/RESULTS.md`): built, default
+    off, `PrimitiveMergeConfig.sky_carve_keep_lidar_points` / `sky_carve_keep_lidar_radius_m` (a drop with that many
+    LiDAR returns within the radius stays). The returns are passed as `merge_primitives_and_batch(...,
+    lidar_points_world=...)`; no CLI path supplies them (the index carries no LiDAR). CPU tests in
+    `tests/test_sky_merge_carve.py`.
+    - Merge diagnostic, 1 return within 0.5 / 1.0 m, both checkpoints, 3 logs, held-out odd frames, single seed. The
+      rule saves 32–71 % of the plain carve's drops on 00885, against 0.5–8.8 % on 01008 / 02778.
+    - Rule 2 ("LiDAR keep works"): the 00885 loss is gone (−0.009 to +0.002 dB), and 68–100 % of the carve's gain
+      stays elsewhere. The worst 00885 frame goes from −1.0 / −1.3 dB to −0.10 to +0.21.
+    - Rule 3 (PLY): keep skyobs + carve. With the sky flag the rule adds +0.024 to +0.046 dB on 00885 but loses 0.030 /
+      0.052 dB on field 02778. The mean over 6 runs is +0.003 / +0.001 dB.
+  - 12 epochs on the field labels (`..._field_12ep.yaml`, run `...-field-12ep`, step 3000), evaluated 2026-12-22
+    (`outputs/merge_diag/pqfront-full-reproj-field12ep-3000_T18/RESULTS.md`). It is level with field step 2000;
+    single seed; the lr curve differs as well as the length.
+    - E2 val outside 23.10 → 23.16 dB (+0.06, CI [+0.01, +0.13], 9/12 logs); inside +0.07 (CI spans 0); train
+      +0.04 / +0.05.
+    - Depth vs LiDAR is level. The field labels' short bias under 40 m stays (−5.2 % at 20–40 m on val).
+    - Merge gap 0.98 / 0.89 / 1.49 dB on 00885 / 01008 / 02778 (field 2000: 0.97 / 0.89 / 1.47). Raw PSNR is
+      0.03–0.12 dB lower, mostly colour.
+    - Both sky flags hold: +0.07 / +0.13 / +0.20 dB over m5vox on held-out odd frames.
+  - Training-side counterpart, **launched by the user 2026-12-22 ~14:04** (run `...-outside20s-reproj-field-12ep`):
+    `configs/training/pmt_openscene_full_sweeps_pqfront_lora_r128_outside20s_reproj_field_12ep.yaml`. Its baseline is
+    the `-12ep` run at step 3000 above.
+    - It is the `-12ep` field run with outside supervision reaching 20 s instead of 2.5 s outside the window.
+    - Index count (`outputs/merge_diag/outside_reach.py`): about 18 % of outside frames land ≥ 9 s before the window,
+      where the 2+-chunk ghosts are seen. Only about 28 % stay within 2.5 s (99 % now).
+    - Occlusion by content the window did not reconstruct is unmasked at that range. Risks are in the header.
+    - Trained to step 3000 (2026-12-24 01:04) and evaluated against the `-12ep` run's step 3000 the same day
+      (`outputs/merge_diag/pqfront-full-reproj-outside20s-field12ep-3000_T18/RESULTS.md`). Single seed; the baseline
+      reproduces under today's code within 1.1e-5 dB.
+      - Drawn-over sky excess: −12 % on 01008 and −7 % on 02778, the logs whose ghosts come from 2+ chunks ahead;
+        +4 % on 00885, where the ghosts come from adjacent chunks. The carve removed 44–66 % at step 2000.
+      - Merge gap: 0.98 → 1.00 / 0.89 → 0.88 / 1.49 → 1.44 dB. Merged scene (m5vox): +0.02 / +0.07 / +0.13 dB.
+      - E2: val outside −0.02 dB (CI [−0.09, +0.03], 6/12 logs up); train outside −0.05 (CI [−0.09, −0.03], 1/10),
+        concentrated behind the window. Inside: level on val, +0.04 on train.
+      - Depth vs LiDAR is slightly better at 20–80 m on val (bias at 20–40 m −5.2 % → −4.9 %).
+      - `train/outside_kept_frac` is 0.45 vs 0.62. Both sky flags keep their gains.

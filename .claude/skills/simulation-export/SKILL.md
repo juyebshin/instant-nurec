@@ -25,6 +25,12 @@ The outputs go to `out/<run_id>/ply/<sequence_id>/<stem>.*`:
 
 - `--merge` merges the chunks by frustum ownership, then runs the KL-optimal voxelisation, searching
   the voxel size until it reaches `--n-gaussians`.
+- Sim exports use the sky flags (user decision 2026-12-22): `--merge-sky-observed --merge-sky-carve
+  --merge-sky-carve-frame-stride 2`.
+  - These are the settings the merge diagnostic measured, and the default (`SKY=1`) of
+    `scripts/merge_openscene_front3.sh`.
+  - The CLI defaults stay released (off).
+  - Results: `docs/PMT_FINETUNE.md` §6.
 - Renders need the `render` extra (gsplat, nvdiffrast) and use calibrated rays and rolling-shutter
   poses, not a pinhole approximation.
 - The PLY is the initialisation for NuRec per-scene refinement (`README.md` "What's next?"). View it
