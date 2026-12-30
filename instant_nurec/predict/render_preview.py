@@ -15,7 +15,11 @@ import torch
 
 from PIL import Image
 
-from instant_nurec.primitives.kelvin_primitive import KelvinInstantNuRecPrimitive, KelvinStaticLayer
+from instant_nurec.primitives.kelvin_primitive import (
+    KelvinDynamicLayer,
+    KelvinInstantNuRecPrimitive,
+    KelvinStaticLayer,
+)
 from instant_nurec.utils.batch import DataAndRenderingBatch
 from instant_nurec.utils.cubemap import sample_sky_cubemap
 from instant_nurec.utils.geometry import tquat_to_se3_matrix
@@ -239,14 +243,21 @@ def _reference_renderer_config() -> object:
 
 
 @torch.inference_mode()
-def gaussians_at_timestamp(primitive: KelvinInstantNuRecPrimitive, timestamp_us: int) -> KelvinStaticLayer:
-    """Combine static Gaussians with visible dynamic Gaussians at one instant."""
-    layers = [primitive.static_layer]
-    for dynamic in primitive.dynamic_layers:
+def visible_dynamic_gaussians(dynamic_layers: list[KelvinDynamicLayer], timestamp_us: int) -> list[KelvinStaticLayer]:
+    """Each non-empty dynamic layer at one instant, without its non-finite or transparent Gaussians."""
+    layers = []
+    for dynamic in dynamic_layers:
         if len(dynamic):
             layer = dynamic.interpolate(timestamp_us)
             visible = torch.isfinite(layer.positions).all(dim=-1) & (layer.densities[:, 0] > 1e-5)
             layers.append(layer.mask(visible))
+    return layers
+
+
+@torch.inference_mode()
+def gaussians_at_timestamp(primitive: KelvinInstantNuRecPrimitive, timestamp_us: int) -> KelvinStaticLayer:
+    """Combine static Gaussians with visible dynamic Gaussians at one instant."""
+    layers = [primitive.static_layer, *visible_dynamic_gaussians(primitive.dynamic_layers, timestamp_us)]
     if len(layers) == 1:
         return layers[0]
     return KelvinStaticLayer(**{
@@ -261,10 +272,13 @@ def rasterize_frame(
     context: DataAndRenderingBatch,
     *,
     frame_index: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with_distance: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Rasterize ``static`` for one context frame, before the sky composite and the camera ISP.
 
-    Returns the foreground RGB (H, W, 3), its opacity (H, W) and the frame's world rays (H, W, 6).
+    Returns the foreground RGB (H, W, 3), its opacity (H, W) and the frame's world rays (H, W, 6). ``with_distance``:
+    also the opacity-weighted along-ray hit distance (H, W), the training renderer's ``RGB-d`` channel (divide by
+    the opacity for the expected distance); off, the render is unchanged.
     """
 
     rendering = unpack_optional(unpack_optional(context.rendering).camera)
@@ -328,7 +342,7 @@ def rasterize_frame(
         near_plane=0.2,
         far_plane=torch.finfo(torch.float32).max,
         sh_degree=None,
-        render_mode="RGB",
+        render_mode="RGB-d" if with_distance else "RGB",
         packed=False,
         with_ut=True,
         ut_params=_reference_ut_parameters(),
@@ -339,6 +353,8 @@ def rasterize_frame(
         viewmats_rs=(world_to_camera_end.unsqueeze(0) if rolling_shutter != global_shutter else None),
         **camera_kwargs,
     )
+    if with_distance:
+        return rendered_rgb[0, ..., :3], rendered_alpha[0, ..., 0], world_rays, rendered_rgb[0, ..., 3]
     return rendered_rgb[0, ..., :3], rendered_alpha[0, ..., 0], world_rays
 
 

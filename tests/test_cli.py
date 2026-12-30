@@ -447,6 +447,73 @@ def test_main_render_video_requires_merge_before_preflight(
     fake_run_predict.assert_not_called()
 
 
+def test_main_merge_sky_carve_min_distance_requires_carve_and_sets_config(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_run_predict = _install_runtime_stubs(monkeypatch)
+    json_path = _make_json_path(tmp_path)
+    from instant_nurec.cli import main
+
+    args = ["--ncore-path", str(json_path), "--output-dir", "/o", "--merge", "--merge-sky-carve-min-distance", "80"]
+    with pytest.raises(SystemExit, match="2"):
+        main(args)
+    assert "--merge-sky-carve-min-distance requires --merge-sky-carve" in capsys.readouterr().err
+    fake_run_predict.assert_not_called()
+
+    assert main([*args, "--merge-sky-carve"]) == 0
+    merge_cfg = fake_run_predict.call_args.args[0].predict.primitive_merge
+    assert merge_cfg.sky_carve is True
+    assert merge_cfg.sky_carve_min_distance_m == 80.0
+
+
+def test_main_merge_sky_carve_frame_stride_requires_carve_and_sets_config(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_run_predict = _install_runtime_stubs(monkeypatch)
+    json_path = _make_json_path(tmp_path)
+    from instant_nurec.cli import main
+
+    args = ["--ncore-path", str(json_path), "--output-dir", "/o", "--merge", "--merge-sky-carve-frame-stride", "2"]
+    with pytest.raises(SystemExit, match="2"):
+        main(args)
+    assert "--merge-sky-carve-frame-stride requires --merge-sky-carve" in capsys.readouterr().err
+    fake_run_predict.assert_not_called()
+
+    assert main([*args, "--merge-sky-carve"]) == 0
+    merge_cfg = fake_run_predict.call_args.args[0].predict.primitive_merge
+    assert merge_cfg.sky_carve is True
+    assert merge_cfg.sky_carve_frame_stride == 2
+
+
+def test_main_merge_sky_carve_keep_surface_votes_requires_carve_and_sets_config(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_run_predict = _install_runtime_stubs(monkeypatch)
+    json_path = _make_json_path(tmp_path)
+    from instant_nurec.cli import main
+
+    args = ["--ncore-path", str(json_path), "--output-dir", "/o", "--merge", "--merge-sky-carve-keep-surface-votes", "1"]
+    with pytest.raises(SystemExit, match="2"):
+        main(args)
+    assert "--merge-sky-carve-keep-surface-votes requires --merge-sky-carve" in capsys.readouterr().err
+    with pytest.raises(SystemExit, match="2"):
+        main(["--ncore-path", str(json_path), "--output-dir", "/o", "--merge", "--merge-sky-carve",
+              "--merge-sky-carve-keep-surface-votes", "-1"])
+    assert "must not be negative" in capsys.readouterr().err
+    fake_run_predict.assert_not_called()
+
+    assert main([*args, "--merge-sky-carve"]) == 0
+    merge_cfg = fake_run_predict.call_args.args[0].predict.primitive_merge
+    assert merge_cfg.sky_carve is True
+    assert merge_cfg.sky_carve_keep_surface_votes == 1
+
+
 def test_main_render_video_preflights_dependencies_and_sets_config(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

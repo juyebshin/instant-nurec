@@ -233,6 +233,65 @@ def make_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--merge-coverage-gate",
+        action="store_true",
+        help=(
+            "With --merge: merge chunks in time order and drop a chunk's static Gaussians where the scene kept so far "
+            "already renders its context frames well (opacity >= 0.5 and mean abs RGB error <= 0.1 per 16 px cell; "
+            "PrimitiveMergeConfig.coverage_*), in place of frustum ownership. ReMemSplat's spatial memory as an "
+            "untrained hard mask (instant_nurec/predict/coverage_gate.py). Off by default (released behaviour)."
+        ),
+    )
+    parser.add_argument(
+        "--merge-sky-observed",
+        action="store_true",
+        help=(
+            "With --merge: each texel of the merged sky cubemap averages only the chunks that observed sky there "
+            "(PrimitiveMergeConfig.sky_merge_observed); texels no chunk observed keep the released rule. Off by "
+            "default (released behaviour: every chunk's sky weighted by its feathered mask + 0.01)."
+        ),
+    )
+    parser.add_argument(
+        "--merge-sky-carve",
+        action="store_true",
+        help=(
+            "With --merge: drop static Gaussians that project onto open sky in context frames of other chunks "
+            "(PrimitiveMergeConfig.sky_carve*, instant_nurec/predict/sky_carve.py). Off by default (released "
+            "behaviour)."
+        ),
+    )
+    parser.add_argument(
+        "--merge-sky-carve-min-distance",
+        type=float,
+        default=0.0,
+        metavar="M",
+        help=(
+            "With --merge-sky-carve: a context frame votes only for Gaussians at least M metres from its camera "
+            "(PrimitiveMergeConfig.sky_carve_min_distance_m). Default 0: every distance votes."
+        ),
+    )
+    parser.add_argument(
+        "--merge-sky-carve-frame-stride",
+        type=int,
+        default=1,
+        metavar="N",
+        help=(
+            "With --merge-sky-carve: only every N-th context frame of a chunk votes "
+            "(PrimitiveMergeConfig.sky_carve_frame_stride). Default 1: every frame. The merge diagnostic measured 2."
+        ),
+    )
+    parser.add_argument(
+        "--merge-sky-carve-keep-surface-votes",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "With --merge-sky-carve: keep a Gaussian that at least N voting frames of other chunks see as a surface "
+            "at its distance, whatever its open-sky votes (PrimitiveMergeConfig.sky_carve_keep_surface_votes). "
+            "Default 0: off."
+        ),
+    )
+    parser.add_argument(
         "--cuboid-padding",
         metavar=("X", "Y", "Z"),
         type=float,
@@ -304,6 +363,14 @@ def make_parser() -> argparse.ArgumentParser:
         "model pass per frame position per chunk). Static layer and sky only. The other outputs do not change.",
     )
     parser.add_argument(
+        "--proximity-render-dynamic",
+        action="store_true",
+        help="With --proximity-render and --include-dynamic, also render <seq>.proximity_dynamic.mp4 (and "
+        "proximity_dynamic_images/ with --save-video-frames): the proximity render with the merged dynamic layer "
+        "drawn as in <seq>.render.mp4, in front of or behind the static colour per pixel by expected ray distance. "
+        "The other outputs do not change.",
+    )
+    parser.add_argument(
         "--source-video",
         action="store_true",
         help="With --render-video and --index-path, also write the camera's source images as <seq>.source.mp4 "
@@ -333,6 +400,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--source-video requires --render-video and --index-path")
     if args.proximity_render and not args.render_video:
         parser.error("--proximity-render requires --render-video")
+    if args.proximity_render_dynamic and not (args.proximity_render and args.include_dynamic):
+        parser.error("--proximity-render-dynamic requires --proximity-render and --include-dynamic")
     if args.save_video_frames and not args.render_video:
         parser.error("--save-video-frames requires --render-video")
     if args.save_video_opacity and not args.render_video:
@@ -349,6 +418,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--keep-parked-unmerged requires --merge")
     if args.recolor_static and not args.merge:
         parser.error("--recolor-static requires --merge")
+    if args.merge_coverage_gate and not args.merge:
+        parser.error("--merge-coverage-gate requires --merge")
+    for flag in ("merge_sky_observed", "merge_sky_carve"):
+        if getattr(args, flag) and not args.merge:
+            parser.error(f"--{flag.replace('_', '-')} requires --merge")
+    if args.merge_sky_carve_min_distance != 0.0 and not args.merge_sky_carve:
+        parser.error("--merge-sky-carve-min-distance requires --merge-sky-carve")
+    if args.merge_sky_carve_min_distance < 0:
+        parser.error("--merge-sky-carve-min-distance must not be negative")
+    if args.merge_sky_carve_frame_stride != 1 and not args.merge_sky_carve:
+        parser.error("--merge-sky-carve-frame-stride requires --merge-sky-carve")
+    if args.merge_sky_carve_frame_stride < 1:
+        parser.error("--merge-sky-carve-frame-stride must be at least 1")
+    if args.merge_sky_carve_keep_surface_votes != 0 and not args.merge_sky_carve:
+        parser.error("--merge-sky-carve-keep-surface-votes requires --merge-sky-carve")
+    if args.merge_sky_carve_keep_surface_votes < 0:
+        parser.error("--merge-sky-carve-keep-surface-votes must not be negative")
     if args.max_chunks <= 0:
         parser.error("--max-chunks must be greater than zero")
     if args.chunk_overlap_frames < 0:
@@ -462,11 +548,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 accumulate_voxel_size_m=args.accumulate_voxel_m,
                 keep_parked_unmerged=args.keep_parked_unmerged,
                 recolor_static_layer=args.recolor_static,
+                coverage_gate=args.merge_coverage_gate,
+                sky_merge_observed=args.merge_sky_observed,
+                sky_carve=args.merge_sky_carve,
+                sky_carve_min_distance_m=args.merge_sky_carve_min_distance,
+                sky_carve_frame_stride=args.merge_sky_carve_frame_stride,
+                sky_carve_keep_surface_votes=args.merge_sky_carve_keep_surface_votes,
             ),
             render_preview=args.render_preview,
             render_video=args.render_video,
             save_video_frames=args.save_video_frames,
             proximity_render=args.proximity_render,
+            proximity_render_dynamic=args.proximity_render_dynamic,
             save_video_opacity=args.save_video_opacity,
             checkpoint_path=str(args.checkpoint) if args.checkpoint is not None else None,
         ),
@@ -568,11 +661,18 @@ def _main_index(args: argparse.Namespace, parser: argparse.ArgumentParser, profi
                 accumulate_voxel_size_m=args.accumulate_voxel_m,
                 keep_parked_unmerged=args.keep_parked_unmerged,
                 recolor_static_layer=args.recolor_static,
+                coverage_gate=args.merge_coverage_gate,
+                sky_merge_observed=args.merge_sky_observed,
+                sky_carve=args.merge_sky_carve,
+                sky_carve_min_distance_m=args.merge_sky_carve_min_distance,
+                sky_carve_frame_stride=args.merge_sky_carve_frame_stride,
+                sky_carve_keep_surface_votes=args.merge_sky_carve_keep_surface_votes,
             ),
             render_preview=args.render_preview,
             render_video=args.render_video,
             save_video_frames=args.save_video_frames,
             proximity_render=args.proximity_render,
+            proximity_render_dynamic=args.proximity_render_dynamic,
             save_video_opacity=args.save_video_opacity,
             video_source_resolution=args.video_source_resolution,
             source_video=args.source_video,

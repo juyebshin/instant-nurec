@@ -19,8 +19,10 @@ Render modes: rgb (Gaussians over the sky, through the chosen camera's ISP affin
 without sky, semantic class (the PLY's ``semantic_class`` from ``--index-path`` runs; otherwise only its road / sky
 masks), depth (ray distance) and opacity. With a ``--proximity-render`` export (its ``.proximity.pt`` sidecar next to
 the PLY) "rgb (proximity)" draws the CLI's proximity render through the view: the owner chunk is the one whose context
-span holds the slider time, and colour comes from the copies made nearest the view. Static layer and sky only (no
-dynamic layer, class filter or frustum occlusion); validated on the logged trajectory only, not off it.
+span holds the slider time, and colour comes from the copies made nearest the view. With "dynamic layer" on, the
+dynamic layer (``.dynamic.npz``) at the slider time is drawn in it as ``--proximity-render-dynamic`` draws it (static
+and dynamic composited per pixel by expected ray distance). No class filter or frustum occlusion; validated on the
+logged trajectory only, not off it.
 Click a context-camera frustum to look through it: the view, time and ISP camera snap to that frame. Moving the
 camera renders at a reduced size and refines once the view rests.
 Frames go as JPEG only; "frustums behind geometry" adds the depth PNG (~20x the JPEG) to refined frames.
@@ -78,9 +80,14 @@ from instant_nurec.predict.render_preview import (  # noqa: E402
     _reference_renderer_config,
     _reference_ut_parameters,
     require_gsplat,
+    visible_dynamic_gaussians,
 )
 from instant_nurec.predict.proximity_render import ProximityRenderer
-from instant_nurec.primitives.kelvin_primitive import KelvinDynamicLayer, KelvinSemanticClass  # noqa: E402
+from instant_nurec.primitives.kelvin_primitive import (  # noqa: E402
+    KelvinDynamicLayer,
+    KelvinSemanticClass,
+    KelvinStaticLayer,
+)
 from instant_nurec.utils.cubemap import sample_sky_cubemap  # noqa: E402
 from instant_nurec.utils.gaussians.utils import C0  # noqa: E402
 
@@ -141,21 +148,29 @@ class Scene:
         if (path := _sidecar(ply, ".proximity.pt")) is not None:
             self.proximity = ProximityRenderer.load(path, device)
 
-        self.dynamic = None
+        # layer 0 is self.dynamic (the track editor's); layers past 0 (e.g. actor-completion's viewer_scene actors,
+        # whose keyframe count differs from layer 0's) are rendered beside it, read-only
+        self.dynamic, self.dynamic_extra = None, []
         if (path := _sidecar(ply, ".dynamic.npz")) is not None:
             dyn = np.load(path)
-            if int(dyn["n_layers"]) > 0 and len(dyn["layer_0_max_densities"]) > 0:
-                bounds = dyn["layer_0_motion_time_bounds_us"] if "layer_0_motion_time_bounds_us" in dyn else None
-                self.dynamic = KelvinDynamicLayer(
-                    rotations=t(dyn["layer_0_rotations"]).float(),
-                    scales=t(dyn["layer_0_scales"]).float(),
-                    rgb=t(dyn["layer_0_rgb"]).float(),
-                    max_densities=t(dyn["layer_0_max_densities"]).float(),
-                    keyframe_positions=t(dyn["layer_0_keyframe_positions"]).float(),
-                    keyframe_timestamps_us=t(dyn["layer_0_keyframe_timestamps_us"]).long(),
-                    falloff=bool(dyn["layer_0_falloff"]),
+
+            def layer(i: int) -> KelvinDynamicLayer:
+                bounds = dyn[f"layer_{i}_motion_time_bounds_us"] if f"layer_{i}_motion_time_bounds_us" in dyn else None
+                return KelvinDynamicLayer(
+                    rotations=t(dyn[f"layer_{i}_rotations"]).float(),
+                    scales=t(dyn[f"layer_{i}_scales"]).float(),
+                    rgb=t(dyn[f"layer_{i}_rgb"]).float(),
+                    max_densities=t(dyn[f"layer_{i}_max_densities"]).float(),
+                    keyframe_positions=t(dyn[f"layer_{i}_keyframe_positions"]).float(),
+                    keyframe_timestamps_us=t(dyn[f"layer_{i}_keyframe_timestamps_us"]).long(),
+                    falloff=bool(dyn[f"layer_{i}_falloff"]),
                     motion_time_bounds_us=None if bounds is None else t(bounds).long(),
                 )
+
+            if int(dyn["n_layers"]) > 0 and len(dyn["layer_0_max_densities"]) > 0:
+                self.dynamic = layer(0)
+                self.dynamic_extra = [layer(i) for i in range(1, int(dyn["n_layers"]))
+                                      if len(dyn[f"layer_{i}_max_densities"]) > 0]
 
         self.cameras = None
         if (path := _sidecar(ply, ".cameras.npz")) is not None:
@@ -240,8 +255,8 @@ class Renderer:
         means, quats, scales = s.positions[keep], s.rotations[keep], s.scales[keep]
         opacities = s.densities[keep]
         colors = self.palette[s.semantic[keep]] if semantic else s.rgb[keep]
-        if dynamic:
-            layer = s.dynamic.interpolate(t_us)
+        for d in (s.dynamic, *s.dynamic_extra) if dynamic else ():
+            layer = d.interpolate(t_us)
             visible = torch.isfinite(layer.positions).all(-1) & (layer.densities[:, 0] > 1e-5)
             means = torch.cat([means, layer.positions[visible]])
             quats = torch.cat([quats, torch.nn.functional.normalize(layer.rotations[visible], dim=-1)])
@@ -273,21 +288,28 @@ class Renderer:
             out, alpha, _ = raster(self.mixed_batch)
         return out, alpha
 
-    def _render_proximity(self, camera, t_us: int, affine_index: int) -> np.ndarray:
+    def _render_proximity(self, camera, t_us: int, affine_index: int, dynamic: bool = False) -> np.ndarray:
         """The CLI's --proximity-render frame (ProximityRenderer.compose) through this camera: the owner chunk is the
-        one whose context span holds the slider time; static layer and sky only (no dynamic layer, no class filter)."""
+        one whose context span holds the slider time; no class filter. ``dynamic``: with the dynamic layer at the
+        slider time, as --proximity-render-dynamic."""
         c2w_t, rays = camera[0], camera[4]
 
-        def raster(layer):
+        def raster(layer, with_distance=False):
             out, alpha = self._raster(layer.positions, torch.nn.functional.normalize(layer.rotations, dim=-1),
                                       layer.scales, layer.densities[:, 0], layer.rgb, camera)
-            return out[0, ..., :3], alpha[0, ..., 0], rays[..., 3:]
+            return out[0, ..., :3], alpha[0, ..., 0], rays[..., 3:], *((out[0, ..., 3],) if with_distance else ())
 
-        prox = self.scene.proximity
+        s, prox = self.scene, self.scene.proximity
         affine = (prox.affine_matrix[affine_index].float() if affine_index >= 0
                   else torch.eye(3, 4, device=c2w_t.device))
+        moving = None
+        if dynamic and s.dynamic is not None and self.show_movable:
+            layers = visible_dynamic_gaussians([s.dynamic, *s.dynamic_extra], t_us)
+            moving = layers[0] if len(layers) == 1 else KelvinStaticLayer(**{
+                name: torch.cat([getattr(g, name) for g in layers])
+                for name in ("positions", "rotations", "scales", "densities", "rgb")}) if layers else None
         with self.lock:
-            image, _, _ = prox.compose(raster, c2w_t[:3, 3], t_us, affine)
+            image, _, _ = prox.compose(raster, c2w_t[:3, 3], t_us, affine, dynamic=moving)
         return (image.clamp(0, 1) * 255).byte().cpu().numpy()
 
     @torch.inference_mode()
@@ -308,7 +330,7 @@ class Renderer:
 
         camera = (c2w_t, K, w, h, rays, near)
         if mode == "rgb (proximity)":
-            return self._render_proximity(camera, t_us, affine_index), None
+            return self._render_proximity(camera, t_us, affine_index, dynamic), None
         with self.lock:
             out, alpha = self._raster(*self._gaussians(mode == "semantic", t_us, dynamic), camera)
         fg, alpha = out[0, ..., :3], alpha[0]
@@ -546,7 +568,7 @@ class Viewer:
         self.clients: dict[int, dict] = {}
         gui = self.server.gui
         n_static = len(scene.positions)
-        n_dynamic = 0 if scene.dynamic is None else len(scene.dynamic)
+        n_dynamic = 0 if scene.dynamic is None else len(scene.dynamic) + sum(len(d) for d in scene.dynamic_extra)
         gui.add_markdown(f"**{n_static:,}** static, **{n_dynamic:,}** dynamic Gaussians  \n"
                          f"classes from {scene.semantic_source}")
         modes = ("rgb", "rgb (no sky)", "semantic", "depth", "opacity")
@@ -774,7 +796,7 @@ def main() -> None:
     device = torch.device("cuda")
     t = time.time()
     scene = Scene(args.ply, device)
-    n_dynamic = 0 if scene.dynamic is None else len(scene.dynamic)
+    n_dynamic = 0 if scene.dynamic is None else len(scene.dynamic) + sum(len(d) for d in scene.dynamic_extra)
     n_cameras = 0 if scene.cameras is None else len(scene.cameras["c2w"])
     print(f"Loaded {len(scene.positions):,} static + {n_dynamic:,} dynamic Gaussians, {n_cameras} context cameras "
           f"in {time.time() - t:.1f} s", flush=True)

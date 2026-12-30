@@ -18,8 +18,12 @@ for them, with no extra pass. A frame is drawn as follows:
 - elsewhere (sky, holes): the owner chunk rendered alone.
 
 The owner chunk's sky is used throughout, and the merged scene's affine. All colours are mapped into that affine as
-the merge does. Static layer and sky only: dynamic layers are not drawn. This is a viewpoint-dependent renderer, so
-it does not give a better static PLY.
+the merge does. ``render`` draws the static layer and sky only. ``render_dynamic`` (``PredictConfig.
+proximity_render_dynamic``) also draws the merged scene's dynamic layers as ``render_composited_frame`` draws them,
+at the frame's mid-exposure time: the static selection above and the dynamic Gaussians are rasterised apart and
+composited per pixel, the one with the nearer expected ray distance in front (``depth_composite``). One joint
+rasterisation is not possible because the static colour is a per-pixel choice among several rasterisations (bands,
+owner), not one set of Gaussians. This is a viewpoint-dependent renderer, so it does not give a better static PLY.
 """
 
 from __future__ import annotations
@@ -33,8 +37,13 @@ from instant_nurec.predict.render_preview import (
     _camera_affine_index,
     composite_sky_and_affine,
     rasterize_frame,
+    visible_dynamic_gaussians,
 )
-from instant_nurec.primitives.kelvin_primitive import KelvinInstantNuRecPrimitive, KelvinStaticLayer
+from instant_nurec.primitives.kelvin_primitive import (
+    KelvinDynamicLayer,
+    KelvinInstantNuRecPrimitive,
+    KelvinStaticLayer,
+)
 from instant_nurec.utils.batch import DataAndRenderingBatch
 from instant_nurec.utils.cubemap import rotate_sky_cubemap, sample_sky_cubemap
 from instant_nurec.utils.geometry import se3_matrix_inverse, tquat_to_se3_matrix
@@ -123,15 +132,36 @@ def _band_masks(layer: KelvinStaticLayer, chunk_ids: torch.Tensor, centre: torch
             (distance > mid) & (distance <= FAR_BAND_M)]
 
 
+def depth_composite(
+    a: tuple[torch.Tensor, torch.Tensor, torch.Tensor], b: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two rasterised layers, each (premultiplied foreground (H, W, 3), opacity (H, W), opacity-weighted ray distance
+    (H, W)), composited per pixel with the nearer expected distance (weighted distance / opacity) in front, ``a`` on
+    ties. Returns foreground and opacity. A transparent layer has expected distance 0, which puts it in front, where
+    it adds nothing."""
+    (a_fg, a_alpha, a_distance), (b_fg, b_alpha, b_distance) = a, b
+    a_first = a_distance / a_alpha.clamp_min(1e-6) <= b_distance / b_alpha.clamp_min(1e-6)
+    fg = torch.where(a_first[..., None], a_fg + (1.0 - a_alpha)[..., None] * b_fg,
+                     b_fg + (1.0 - b_alpha)[..., None] * a_fg)
+    return fg, a_alpha + b_alpha - a_alpha * b_alpha
+
+
 class ProximityRenderer:
     """Renders frames of the merged scene's reference frame from the chunks' nearest copies (module docstring)."""
 
-    def __init__(self, chunks: list[ProximityChunk], affine_matrix: torch.Tensor, device: torch.device) -> None:
+    def __init__(
+        self,
+        chunks: list[ProximityChunk],
+        affine_matrix: torch.Tensor,
+        device: torch.device,
+        dynamic_layers: list[KelvinDynamicLayer] | None = None,
+    ) -> None:
         if not chunks:
             raise ValueError("ProximityRenderer needs at least one chunk")
         self.chunks = chunks
         self.affine_matrix = affine_matrix.to(device)
         self.device = device
+        self.dynamic_layers = dynamic_layers  # the merged scene's, for render_dynamic; not in the sidecar
         self._owner: int | None = None
         self._pool: dict | None = None
 
@@ -163,26 +193,46 @@ class ProximityRenderer:
 
     @torch.inference_mode()
     def compose(
-        self, raster, centre: torch.Tensor, timestamp_us: int, affine: torch.Tensor
+        self, raster, centre: torch.Tensor, timestamp_us: int, affine: torch.Tensor,
+        dynamic: KelvinStaticLayer | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The module docstring's frame for any camera: ``raster(layer) -> (foreground (H, W, 3), opacity (H, W),
         world ray directions (H, W, 3))`` rasterises a static layer through that camera, ``centre`` is its centre
-        and ``affine`` (3, 4) its ISP. Returns composed RGB (H, W, 3), presence opacity (H, W) and sampled sky."""
+        and ``affine`` (3, 4) its ISP. Returns composed RGB (H, W, 3), presence opacity (H, W) and sampled sky.
+
+        ``dynamic``: Gaussians (the dynamic layers at the frame's time) composited with the static selection by
+        ``depth_composite``; ``raster(layer, with_distance=True)`` must then also return the opacity-weighted ray
+        distance (H, W), and the returned opacity is the presence joined with the dynamic opacity. An empty
+        ``dynamic`` draws the static-only frame."""
+        if dynamic is not None and not len(dynamic):
+            dynamic = None
         pool = self._pool_for(self.owner(timestamp_us))
         centre = centre.to(device=self.device, dtype=torch.float32)
-        single_fg, presence, directions = raster(pool["single"])
+        distance = {"with_distance": True} if dynamic is not None else {}  # no distance: the static-only call
+        single_fg, presence, directions, *single_distance = raster(pool["single"], **distance)
         sky = sample_sky_cubemap(pool["sky"], directions)
         bands = {name: _band_masks(pool[name], pool[f"{name}_chunk"], centre)
                  for name in ("base", "own_last") if len(pool[name])}
         fill_fg = torch.zeros_like(single_fg)
         fill_alpha = torch.zeros_like(presence)
+        fill_distance = torch.zeros_like(presence)
         for k in range(4):
             for name, masks in bands.items():
                 if not bool(masks[k].any()):  # gsplat cannot rasterize an empty layer
                     continue
-                fg, alpha, _ = raster(pool[name].mask(masks[k]))
+                fg, alpha, _, *band_distance = raster(pool[name].mask(masks[k]), **distance)
+                if band_distance:
+                    fill_distance = fill_distance + (1.0 - fill_alpha) * band_distance[0]
                 fill_fg = fill_fg + (1.0 - fill_alpha)[..., None] * fg
                 fill_alpha = fill_alpha + (1.0 - fill_alpha) * alpha
+        if dynamic is not None:
+            guard = presence > GUARD_OPACITY
+            static = (torch.where(guard[..., None], fill_fg, single_fg), torch.where(guard, fill_alpha, presence),
+                      torch.where(guard, fill_distance, single_distance[0]))
+            dynamic_fg, dynamic_alpha, _, dynamic_distance = raster(dynamic, with_distance=True)
+            fg, alpha = depth_composite(static, (dynamic_fg, dynamic_alpha, dynamic_distance))
+            composed = composite_sky_and_affine(fg, alpha, sky, affine)
+            return composed, presence + (1.0 - presence) * dynamic_alpha, sky
         fill = composite_sky_and_affine(fill_fg, fill_alpha, sky, affine)
         single = composite_sky_and_affine(single_fg, presence, sky, affine)
         composed = torch.where((presence > GUARD_OPACITY)[..., None], fill, single)
@@ -190,18 +240,32 @@ class ProximityRenderer:
 
     @torch.inference_mode()
     def render(
-        self, context: DataAndRenderingBatch, timestamp_us: int, frame_index: int = 0
+        self, context: DataAndRenderingBatch, timestamp_us: int, frame_index: int = 0, *, dynamic: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Composed RGB (H, W, 3), presence opacity (H, W) and sampled sky (H, W, 3), as ``render_composited_frame``."""
+        """Composed RGB (H, W, 3), presence opacity (H, W) and sampled sky (H, W, 3), as ``render_composited_frame``.
+        ``dynamic``: with ``dynamic_layers`` at the frame's mid-exposure time, as ``render_composited_frame`` takes
+        them (``render_dynamic``)."""
         rendering = unpack_optional(unpack_optional(context.rendering).camera)
         centre = tquat_to_se3_matrix(rendering.poses_tquat_startend[frame_index, 1], unbatch=True)[:3, 3]
 
-        def raster(layer: KelvinStaticLayer):
-            fg, alpha, rays = rasterize_frame(layer, context, frame_index=frame_index)
-            return fg, alpha, rays[..., 3:]
+        def raster(layer: KelvinStaticLayer, **kwargs):
+            fg, alpha, rays, *distance = rasterize_frame(layer, context, frame_index=frame_index, **kwargs)
+            return fg, alpha, rays[..., 3:], *distance
 
         affine = self.affine_matrix[_camera_affine_index(context, frame_index)].float()
-        return self.compose(raster, centre, timestamp_us, affine)
+        if not dynamic:
+            return self.compose(raster, centre, timestamp_us, affine)
+        stamps = rendering.timestamps_startend_us_cpu[frame_index]
+        midpoint_us = (int(stamps[0]) + int(stamps[1])) // 2
+        layers = visible_dynamic_gaussians(self.dynamic_layers or [], midpoint_us)
+        moving = KelvinStaticLayer.concatenate(layers) if layers else None  # None: nothing visible at this time
+        return self.compose(raster, centre, timestamp_us, affine, dynamic=moving)
+
+    def render_dynamic(
+        self, context: DataAndRenderingBatch, timestamp_us: int, frame_index: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``render`` with the dynamic layers (``render_reference_video``'s ``frame_renderer``)."""
+        return self.render(context, timestamp_us, frame_index, dynamic=True)
 
     def save(self, path, T_world: torch.Tensor | None = None) -> None:
         """The chunks and affine as a ``.proximity.pt`` sidecar (``tools/viewer.py``), moved by ``T_world`` (4, 4)

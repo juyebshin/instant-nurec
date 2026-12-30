@@ -183,3 +183,180 @@ def test_sidecar_moves_into_the_ply_frame(tmp_path):
     assert torch.allclose(c.centres, chunk.centres @ R.T + t, atol=1e-5)
     dirs = torch.nn.functional.normalize(torch.randn(64, 3), dim=-1)
     assert torch.allclose(sample_sky_cubemap(c.sky_cubemap, dirs @ R.T), sample_sky_cubemap(sky, dirs), atol=1e-4)
+
+
+@dataclass
+class _FakeSparseOutput:
+    positions: torch.Tensor
+    rotations: torch.Tensor
+    scales: torch.Tensor
+    densities: torch.Tensor
+    rgb: torch.Tensor
+    semantic_class: torch.Tensor
+    normals: torch.Tensor
+    source_indices: torch.Tensor
+    presence: None = None
+
+
+def _sparse_core(rgb, *rest):
+    """A point-query stand-in: every view of the pass makes one Gaussian per pixel, listed last pixel first, valued
+    (view id, views in the pass, pixel); source_indices index the pass's own (V', H, W) pixels."""
+    n_views, n_pixels = rgb.shape[1], rgb.shape[2] * rgb.shape[3]
+    ids = rgb[0, :, 0, 0, 0]
+    rows = [(v, p) for v in range(n_views) for p in reversed(range(n_pixels))]
+    value = torch.tensor([[float(ids[v]), float(n_views), float(p)] for v, p in rows])[None]  # (1, N, 3)
+    return _FakeSparseOutput(*(value for _ in range(5)), semantic_class=value[..., 0].long(), normals=value,
+                             source_indices=torch.tensor([[v * n_pixels + p for v, p in rows]]))
+
+
+def test_own_last_sparse_takes_each_views_gaussians_from_the_pass_that_ends_at_it():
+    # 2 cameras x 3 frames, views stored out of time order, 1 x 2 pixels each
+    view_end_us = torch.tensor([300, 100, 200, 100, 300, 200])
+    camera = torch.tensor([[0, 0, 0, 1, 1, 1]])
+    view_id = torch.arange(6.0)
+    model = SimpleNamespace(static_core=_sparse_core, _OWN_LAST_FIELDS=KelvinInferenceModel._OWN_LAST_FIELDS)
+    model._own_last_sparse = lambda *args: KelvinInferenceModel._own_last_sparse(model, *args)
+    rgb = view_id[None, :, None, None, None].expand(1, 6, 1, 2, 3)
+    tensors = (rgb, torch.zeros(1, 6, 4, 4), torch.zeros(1, 6, 2), torch.zeros(1, 6, 1, 2, 6),
+               torch.zeros(1, 6, 1, 2), camera)
+    rendering = SimpleNamespace(timestamps_startend_us_cpu=torch.stack([view_end_us - 10, view_end_us], -1))
+    out = KelvinInferenceModel._own_last_output(model, _sparse_core(*tensors), tensors, rendering)
+    ids, n, pixel = out.positions[0].T
+    source = out.source_indices[0]
+    assert len(source) == 12 and sorted(source.tolist()) == list(range(12))  # every pixel once
+    assert torch.equal(source // 2, ids.long())  # mapped to the full pass's views
+    assert torch.equal(source % 2, pixel.long())
+    # each view comes from the pass of its position p (rank in its camera's time order), which holds 2 (p + 1) views
+    views_in_pass = {0: 6.0, 1: 2.0, 2: 4.0, 3: 2.0, 4: 6.0, 5: 4.0}
+    assert all(float(k) == views_in_pass[int(v)] for v, k in zip(ids, n, strict=True))
+    for name in KelvinInferenceModel._OWN_LAST_FIELDS:
+        assert getattr(out, name).shape[:2] == (1, 12)
+
+
+def test_tag_sources_uses_each_sparse_gaussians_source_pixel():
+    # 2 views x 1 x 2 pixels, each pixel's ray origin distinct; the sparse output lists pixels in a shuffled order
+    rays = torch.zeros(1, 2, 1, 2, 6)
+    rays[..., :3] = torch.arange(12.0).reshape(1, 2, 1, 2, 3)
+    source = torch.tensor([[3, 0, 2, 1]])
+    value = torch.rand(1, 4, 3)
+
+    def core(*tensors, retain_features=False):
+        return SimpleNamespace(
+            positions=value, rotations=torch.rand(1, 4, 4), scales=value, densities=torch.ones(1, 4, 1), rgb=value,
+            semantic_class=torch.tensor([[0, 3, 0, 0]]), normals=value, source_indices=source, presence=None,
+            sky_cubemap=torch.zeros(1, 6, 2, 2, 3), sky_cubemap_mask=torch.zeros(1, 6, 2, 2, 1),
+            affine_matrix=torch.zeros(1, 1, 3, 4))
+
+    model = SimpleNamespace(
+        motion_source="tracks", include_dynamic=False, static_core=core, _validate_input_shape=lambda rgb: None,
+        _extract_tensors=lambda batch: (torch.zeros(1, 2, 1, 2, 3), None, None, rays, None, torch.zeros(1, 2)),
+        _semantic_movable_value=lambda: 4, _empty_dynamic_layer=lambda device: None)
+    model._compute_motion = lambda *args: KelvinInferenceModel._compute_motion(model, *args)
+    batch = SimpleNamespace(rendering=SimpleNamespace(camera=SimpleNamespace()))
+    (prim,) = KelvinInferenceModel.reconstruct(model, [batch], tag_sources=True)
+    assert torch.equal(prim.static_layer.source_origins, rays.reshape(-1, 6)[source[0], :3])
+    (prim,) = KelvinInferenceModel.reconstruct(model, [batch])
+    assert prim.static_layer.source_origins is None
+
+
+def test_depth_composite():
+    def flat(rgb, alpha, distance):
+        return torch.tensor(rgb).expand(1, 1, 3) * alpha, torch.full((1, 1), alpha), torch.full((1, 1), alpha * distance)
+
+    red, blue = (1.0, 0, 0), (0, 0, 1.0)
+    fg, alpha = pr.depth_composite(flat(red, 0.6, 10.0), flat(blue, 0.5, 5.0))  # blue nearer: in front
+    assert torch.allclose(fg[0, 0], torch.tensor(blue) * 0.5 + 0.5 * torch.tensor(red) * 0.6)
+    assert torch.allclose(alpha, torch.tensor([[0.8]]))
+    fg, _ = pr.depth_composite(flat(red, 0.6, 4.0), flat(blue, 0.5, 5.0))  # red nearer
+    assert torch.allclose(fg[0, 0], torch.tensor(red) * 0.6 + 0.4 * torch.tensor(blue) * 0.5)
+    for a, b in ((flat(red, 0.0, 0.0), flat(blue, 0.5, 5.0)), (flat(blue, 0.5, 5.0), flat(red, 0.0, 0.0))):
+        fg, alpha = pr.depth_composite(a, b)  # a transparent layer adds nothing, either way round
+        assert torch.allclose(fg[0, 0], torch.tensor(blue) * 0.5) and torch.allclose(alpha, torch.tensor([[0.5]]))
+
+
+def _dynamic_renderer(monkeypatch, H=1, W=1):
+    """The banded test scene of test_render_fills_bands_in_order_and_guards_with_the_owner, rasterised by a fake that
+    gives each layer one flat colour, opacity = its first density and distance = its first position's z."""
+    calls = []
+
+    def fake_rasterize(layer, context, frame_index=0, with_distance=False):
+        calls.append(with_distance)
+        a, z = float(layer.densities[0, 0]), float(layer.positions[0, 2])
+        out = layer.rgb[0].expand(H, W, 3) * a, torch.full((H, W), a), torch.zeros(H, W, 6)
+        return (*out, torch.full((H, W), a * z)) if with_distance else out
+
+    monkeypatch.setattr(pr, "rasterize_frame", fake_rasterize)
+    monkeypatch.setattr(pr, "sample_sky_cubemap", lambda sky, dirs: torch.full((H, W, 3), 0.9))
+    monkeypatch.setattr(pr, "_camera_affine_index", lambda context, frame_index: 0)
+    near = torch.tensor([[0.0, 0.0, 0.5]])
+    static = _layer(1, near, 0.8, (1.0, 0.0, 0.0))
+    static.positions = torch.tensor([[0.0, 0.0, 10.0]])  # the static surface 10 m out
+    chunk = pr.ProximityChunk(base=static, own_last=static.mask(torch.tensor([False])),
+                              sky_cubemap=torch.zeros(6, 2, 2, 3), span_us=(0, 1000), centres=torch.zeros(1, 3))
+    renderer = pr.ProximityRenderer([chunk], torch.cat([torch.eye(3), torch.zeros(3, 1)], 1)[None],
+                                    torch.device("cpu"), dynamic_layers=["layers"])
+    renderer._pool_for(0)["single"] = static
+    tquat = torch.tensor([[[0.0, 0, 0, 0, 0, 0, 1], [0.0, 0, 0, 0, 0, 0, 1]]])
+    camera = SimpleNamespace(poses_tquat_startend=tquat, timestamps_startend_us_cpu=torch.tensor([[100, 300]]))
+    return renderer, SimpleNamespace(rendering=SimpleNamespace(camera=camera)), calls
+
+
+def test_render_dynamic_draws_the_dynamic_layer_by_depth_at_mid_exposure(monkeypatch):
+    renderer, context, calls = _dynamic_renderer(monkeypatch)
+    asked = []
+
+    def car_at(z):
+        def visible(layers, timestamp_us):
+            asked.append((layers, timestamp_us))
+            car = _layer(1, None, 0.5, (0.0, 0.0, 1.0))
+            car.positions = torch.tensor([[0.0, 0.0, z]])
+            return [car]
+        return visible
+
+    red, blue, sky = torch.tensor([1.0, 0, 0]), torch.tensor([0.0, 0, 1]), 0.9
+    static_only, presence, _ = renderer.render(context, 200)
+    assert torch.allclose(static_only[0, 0], red * 0.8 + 0.2 * sky) and calls == [False, False]
+    monkeypatch.setattr(pr, "visible_dynamic_gaussians", car_at(5.0))  # the car in front of the static surface
+    composed, opacity, _ = renderer.render_dynamic(context, 200)
+    assert asked == [(["layers"], 200)]  # the renderer's layers at the mid-exposure time, as render_composited_frame
+    assert all(calls[2:])  # every raster of the dynamic frame carries the distance
+    assert torch.allclose(composed[0, 0], blue * 0.5 + 0.5 * red * 0.8 + 0.1 * sky)
+    assert torch.allclose(opacity, presence + (1 - presence) * 0.5)
+    monkeypatch.setattr(pr, "visible_dynamic_gaussians", car_at(20.0))  # the car behind it
+    composed, _, _ = renderer.render_dynamic(context, 200)
+    assert torch.allclose(composed[0, 0], red * 0.8 + 0.2 * blue * 0.5 + 0.1 * sky)
+    monkeypatch.setattr(pr, "visible_dynamic_gaussians", lambda layers, t: [])  # nothing visible: static-only frame
+    composed, opacity, _ = renderer.render_dynamic(context, 200)
+    assert torch.equal(composed, static_only) and torch.equal(opacity, presence)
+
+
+def test_render_dynamic_below_the_guard_composes_with_the_owner_alone(monkeypatch):
+    renderer, context, _ = _dynamic_renderer(monkeypatch)
+    owner = _layer(1, None, 0.3, (0.5, 0.5, 0.5))
+    owner.positions = torch.tensor([[0.0, 0.0, 10.0]])
+    renderer._pool["single"] = owner  # presence 0.3 < GUARD_OPACITY
+    car = _layer(1, None, 0.5, (0.0, 0.0, 1.0))
+    car.positions = torch.tensor([[0.0, 0.0, 5.0]])
+    monkeypatch.setattr(pr, "visible_dynamic_gaussians", lambda layers, t: [car])
+    composed, _, _ = renderer.render_dynamic(context, 200)
+    fg = torch.tensor([0.0, 0, 1]) * 0.5 + 0.5 * torch.tensor([0.5, 0.5, 0.5]) * 0.3
+    assert torch.allclose(composed[0, 0], fg + (1 - (0.5 + 0.3 - 0.15)) * 0.9)
+
+
+def test_cli_proximity_render_dynamic_flag(monkeypatch, capsys):
+    from instant_nurec.cli import main
+
+    for extra in (["--proximity-render-dynamic", "--include-dynamic"],
+                  ["--proximity-render-dynamic", "--proximity-render"]):
+        with pytest.raises(SystemExit) as exc:
+            main(["--ncore-path", "missing.json", "--output-dir", "/tmp/out", "--merge", "--render-video", *extra])
+        assert exc.value.code == 2
+        assert "--proximity-render-dynamic requires --proximity-render and --include-dynamic" in capsys.readouterr().err
+
+
+def test_proximity_render_dynamic_config_default_off():
+    from instant_nurec.config_schema.predict import PredictConfig
+
+    assert PredictConfig().proximity_render_dynamic is False
+    assert PredictConfig(proximity_render=True, include_dynamic=True,
+                         proximity_render_dynamic=True).proximity_render_dynamic is True

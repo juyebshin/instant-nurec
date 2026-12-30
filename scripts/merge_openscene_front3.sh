@@ -14,6 +14,12 @@
 #                                                                 # (default MOTION=none: the index's box tracks)
 #   GPU=0 MODEL=pq-front CAMS=CAM_F0 CKPT=<pq-front .ckpt> RUN_ID=<id> bash scripts/merge_openscene_front3.sh
 #                       # another profile and camera set (default pa-multiview on CAM_F0 CAM_L0 CAM_R0; 2026-12-17)
+#   SKY=0 ...   # the released sky merge, without the default sky flags (below)
+# Sky flags (user decision 2026-12-22: use both in sim exports). The default is SKY=1, which adds
+#   --merge-sky-observed --merge-sky-carve --merge-sky-carve-frame-stride 2,
+# the setting the merge diagnostic measured: +0.07 to +0.29 dB on 6/6 runs, pq-front step 2000, CAM_F0, single seed
+# (outputs/merge_diag/sky_carve_pqfront/RESULTS.md). It is not measured on pa-multiview or on 3 cameras.
+# Exports made before 2026-12-22 used the released merge.
 # Launch detached on this shared machine:
 #   GPU=0 setsid nohup bash scripts/merge_openscene_front3.sh > outputs/predict/merge_front3.log 2>&1 &
 cd "$(dirname "$0")/.."
@@ -29,6 +35,11 @@ CKPT=${CKPT:-checkpoints/training/$RUN/checkpoints/epoch=epoch=07-step=step=2000
 INDEX=data/index/geo/openscene_sweeps/train
 MOTION=${MOTION:-none}
 MODEL=${MODEL:-pa-multiview}
+case ${SKY:-1} in
+  1) SKY_ARGS=(--merge-sky-observed --merge-sky-carve --merge-sky-carve-frame-stride 2) ;;
+  0) SKY_ARGS=() ;;
+  *) echo "SKY must be 1 (sky flags, default) or 0 (released sky merge), got: $SKY"; exit 1 ;;
+esac
 CAM_ARGS=(); for C in ${CAMS:-CAM_F0 CAM_L0 CAM_R0}; do CAM_ARGS+=(--camera-id "$C"); done
 case $MOTION in
   learned) MOTION_ARGS=(--motion-source learned); SUFFIX=-learned ;;
@@ -54,7 +65,7 @@ else
   export INSTANT_NUREC_RUN_ID=${RUN_ID:-openscene-overfit10-pamv-front3-2000$SUFFIX}
   CKPT_ARGS=(--checkpoint "$CKPT")
 fi
-echo "run id $INSTANT_NUREC_RUN_ID  model $MODEL ${CAM_ARGS[*]}  checkpoint ${CKPT}  motion $MOTION  gpu $CUDA_VISIBLE_DEVICES"
+echo "run id $INSTANT_NUREC_RUN_ID  model $MODEL ${CAM_ARGS[*]}  checkpoint ${CKPT}  motion $MOTION  sky ${SKY_ARGS[*]:-released}  gpu $CUDA_VISIBLE_DEVICES"
 
 for L in $LOGS; do
   echo "== $L $(date +%H:%M:%S)"
@@ -63,6 +74,6 @@ for L in $LOGS; do
     "${CAM_ARGS[@]}" \
     --n-frames 18 --max-frame-gap-us 500000 --max-chunks 20 \
     --output-dir outputs/predict --n-gaussians 20000000 \
-    --merge --include-dynamic "${MOTION_ARGS[@]}" --render-video
+    --merge "${SKY_ARGS[@]}" --include-dynamic "${MOTION_ARGS[@]}" --render-video
 done
 echo "done $(date +%H:%M:%S) -> outputs/predict/$INSTANT_NUREC_RUN_ID/ply/<seq>/"

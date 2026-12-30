@@ -107,13 +107,20 @@ class GaussiansInstantNuRecSystem(nn.Module):
         proximity = getattr(self.predict_config, "proximity_render", False)
         if proximity and not self.predict_config.primitive_merge.enabled:
             raise ValueError("proximity_render renders the merged scene's frames; it requires primitive_merge")
+        proximity_dynamic = getattr(self.predict_config, "proximity_render_dynamic", False)
+        if proximity_dynamic and not (proximity and self.predict_config.include_dynamic):
+            raise ValueError("proximity_render_dynamic draws the merged dynamic layer in the proximity render; it "
+                             "requires proximity_render and include_dynamic")
         own_last_layers, spans_us, centres = [], [], []  # proximity_render only
+        coverage_gate = self.predict_config.primitive_merge.enabled and self.predict_config.primitive_merge.coverage_gate
 
         inner_batch_idx: int = 0
         progress_bar = tqdm(total=len(batch), desc="Predicting in chunks")
         while inner_batch_idx < len(batch):
             batch_chunk = batch[inner_batch_idx : inner_batch_idx + _CHUNK_SIZE]
-            primitives_chunk_list = self.forward(batch_chunk, own_sensor_idxs, tag_sources=proximity)
+            primitives_chunk_list = self.forward(
+                batch_chunk, own_sensor_idxs, tag_sources=proximity or coverage_gate
+            )
             context_rig_list = batch_chunk.context_rig if batch_chunk.context_rig is not None else None
             unpruned = [p.static_layer for p in primitives_chunk_list] if proximity else []
             for i in range(len(primitives_chunk_list)):
@@ -165,10 +172,12 @@ class GaussiansInstantNuRecSystem(nn.Module):
                     y_inv_matrices,
                 )
                 renderer = proximity_render.ProximityRenderer(chunks, kelvin_list[0].affine_matrix, self.device)
-                # the merge never sees the source tags, so its outputs are those of proximity_render off
+                # the merge never sees the source tags, so its outputs are those of proximity_render off (the
+                # coverage gate's merge reads them and drops them)
                 primitives_list = [
                     KelvinInstantNuRecPrimitive(
-                        static_layer=replace(p.static_layer, source_origins=None), dynamic_layers=p.dynamic_layers,
+                        static_layer=p.static_layer if coverage_gate else replace(p.static_layer, source_origins=None),
+                        dynamic_layers=p.dynamic_layers,
                         sky_cubemap=p.sky_cubemap, sky_cubemap_mask=p.sky_cubemap_mask, affine_matrix=p.affine_matrix,
                     )
                     for p in kelvin_list
@@ -177,6 +186,8 @@ class GaussiansInstantNuRecSystem(nn.Module):
                 primitives_list, batch, own_sensor_idxs
             )
             primitives_list = [merged_primitive]
+            if renderer is not None and proximity_dynamic:  # the layers .render.mp4 draws
+                renderer.dynamic_layers = cast(KelvinInstantNuRecPrimitive, merged_primitive).dynamic_layers
 
         # Release memory if possible
         gc.collect()
@@ -306,6 +317,17 @@ class GaussiansInstantNuRecSystem(nn.Module):
                     sidecar = path.with_suffix(".proximity.pt")
                     proximity_renderer.save(sidecar, rig.T_world_base)  # the PLY's frame
                     print(f"Wrote the proximity-render sidecar for tools/viewer.py: {sidecar.resolve()}", flush=True)
+                    if proximity_renderer.dynamic_layers is not None:  # proximity_render_dynamic
+                        dynamic_stats = render_reference_video(
+                            cast(KelvinInstantNuRecPrimitive, primitive),
+                            full_camera_rig,
+                            path.with_suffix(".proximity_dynamic.mp4"),
+                            frames_dir=path.parent / "proximity_dynamic_images"
+                            if getattr(self.predict_config, "save_video_frames", False) else None,
+                            frame_renderer=proximity_renderer.render_dynamic,
+                        )
+                        print(f"Wrote the proximity-render video with the dynamic layer "
+                              f"({dynamic_stats.frame_count:,} frames): {dynamic_stats.path.resolve()}", flush=True)
                 if getattr(self.predict_config, "source_video", False):
                     camera_id = predict_dataset.config.camera_ids[0]
                     stamps = full_camera_rig.rig_trajectories[0].cameras_frame_timestamps_us[camera_id][:, 1]

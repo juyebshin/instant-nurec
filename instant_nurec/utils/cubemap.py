@@ -209,7 +209,9 @@ def build_observed_sky_cubemap_with_mask(
     rgb: torch.Tensor,
     sky_mask: torch.Tensor,
     road_mask: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    return_observed: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Build a self-contained sky texture from decoder observations.
 
     Released Kelvin Front/Varying weights do not contain the learned sky head,
@@ -217,7 +219,9 @@ def build_observed_sky_cubemap_with_mask(
     mask for every source ray. Those observations are accumulated into the
     cubemap once during reconstruction. The returned softened mask is retained
     on the primitive so export preprocessing can apply Kelvin's ROAD-Gaussian
-    infill after density pruning.
+    infill after density pruning. ``return_observed``: also return the unsoftened
+    observed-sky mask (6, size, size, 1) float, 1 on texels at least one SKY ray
+    landed in (``PrimitiveMergeConfig.sky_merge_observed`` weights by it).
     """
 
     if size <= 0:
@@ -274,6 +278,8 @@ def build_observed_sky_cubemap_with_mask(
             road_color.view(1, 1, 1, 3),
         )
         empty_mask = torch.zeros((6, size, size, 1), dtype=torch.float32, device=flat_rgb.device)
+        if return_observed:
+            return fallback.contiguous(), empty_mask, empty_mask.clone()
         return fallback.contiguous(), empty_mask
 
     sky_directions = flat_directions[flat_sky_mask]
@@ -288,6 +294,8 @@ def build_observed_sky_cubemap_with_mask(
     observed = (sums / counts.clamp_min(1.0)).reshape(6, size, size, 3)
     observed_mask = (counts > 0).reshape(6, size, size, 1)
     cubemap = torch.where(observed_mask, observed, fallback).contiguous()
+    if return_observed:
+        return cubemap, soften_cubemap_mask(observed_mask), observed_mask.float()
     return cubemap, soften_cubemap_mask(observed_mask)
 
 

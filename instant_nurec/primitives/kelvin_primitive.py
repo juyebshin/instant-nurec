@@ -471,11 +471,16 @@ class KelvinInstantNuRecPrimitive(BaseInstantNuRecPrimitive):
         sky_cubemap: torch.Tensor,
         affine_matrix: torch.Tensor,
         sky_cubemap_mask: torch.Tensor | None = None,
+        sky_cubemap_observed: torch.Tensor | None = None,
     ):
+        """``sky_cubemap_observed`` (optional, (6, S, S, 1) float): the unsoftened observed-sky mask, 1 where a SKY
+        ray landed (``build_observed_sky_cubemap_with_mask``); read only by ``PrimitiveMergeConfig.sky_merge_observed``
+        and ``sky_carve``, and not exported."""
         self.static_layer = static_layer
         self.dynamic_layers = dynamic_layers
         self.sky_cubemap = sky_cubemap
         self.sky_cubemap_mask = sky_cubemap_mask
+        self.sky_cubemap_observed = sky_cubemap_observed
         self.affine_matrix = affine_matrix
         self._post_init_validation()
 
@@ -488,6 +493,10 @@ class KelvinInstantNuRecPrimitive(BaseInstantNuRecPrimitive):
         if self.sky_cubemap_mask is not None:
             assert self.sky_cubemap_mask.shape == (6, cubemap_size, cubemap_size, 1), (
                 "Sky cubemap mask must have shape (6, height, width, 1)"
+            )
+        if self.sky_cubemap_observed is not None:
+            assert self.sky_cubemap_observed.shape == (6, cubemap_size, cubemap_size, 1), (
+                "Observed-sky mask must have shape (6, height, width, 1)"
             )
         assert self.affine_matrix.ndim == 3, "Affine matrix must have shape (n_cameras, 3, 4)"
         assert self.affine_matrix.shape[1:] == (3, 4), "Affine matrix must have shape (n_cameras, 3, 4)"
@@ -540,6 +549,7 @@ class KelvinInstantNuRecPrimitive(BaseInstantNuRecPrimitive):
             sky_cubemap=sky_cubemap,
             sky_cubemap_mask=self.sky_cubemap_mask,
             affine_matrix=self.affine_matrix,
+            sky_cubemap_observed=self.sky_cubemap_observed,
         )
 
     @torch.autocast(device_type="cuda", enabled=False)
@@ -554,6 +564,11 @@ class KelvinInstantNuRecPrimitive(BaseInstantNuRecPrimitive):
                 else None
             ),
             affine_matrix=self.affine_matrix,
+            sky_cubemap_observed=(
+                rotate_sky_cubemap(self.sky_cubemap_observed.float(), T_new[:3, :3])
+                if self.sky_cubemap_observed is not None
+                else None
+            ),
         )
 
     @torch.autocast(device_type="cuda", enabled=False)

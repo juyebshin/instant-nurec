@@ -292,14 +292,17 @@ class KelvinInferenceModel(nn.Module):
         from closer; on a forward drive that is a later frame, so in the full pass the early frames' own copies are
         mostly transparent. In the pass that ends at a view no later frame exists. The last position is the full
         pass itself. Cost: one pass per position (positions 0..T-2) on top of ``output``.
+
+        Sparse (point-query) outputs go to ``_own_last_sparse``.
         """
-        assert output.source_indices is None, "own-last copies need pixel-aligned (dense) outputs"
         camera_idxs = tensors[-1][0].cpu()
         view_end_us = rendering.timestamps_startend_us_cpu[:, 1]
         position = torch.empty_like(camera_idxs)
         for camera in camera_idxs.unique():
             views = torch.where(camera_idxs == camera)[0]
             position[views[torch.argsort(view_end_us[views])]] = torch.arange(len(views))
+        if output.source_indices is not None:
+            return self._own_last_sparse(output, tensors, position)
         names = self._OWN_LAST_FIELDS + (("presence",) if output.presence is not None else ())
         fields = {name: getattr(output, name).clone() for name in names}
         device = tensors[0].device
@@ -311,6 +314,28 @@ class KelvinInferenceModel(nn.Module):
                 value[:, keep[last].to(device)] = getattr(sub, name)[:, last.to(device)]
             del sub
         return replace(output, **fields)
+
+    def _own_last_sparse(self, output: KelvinStaticOutput, tensors: tuple, position: torch.Tensor) -> KelvinStaticOutput:
+        """``_own_last_output`` for sparse (point-query) outputs: a pass on fewer views makes its own set of Gaussians,
+        so each view's Gaussians (by their source pixel's view) are taken whole from the pass that ends at it and
+        concatenated, the last position's from ``output``. ``source_indices`` are mapped to the full pass's pixels."""
+        n_pixels = tensors[0].shape[2] * tensors[0].shape[3]  # rgb (1, V, H, W, 3)
+        device = tensors[0].device
+        position = position.to(device)
+        names = self._OWN_LAST_FIELDS
+        last_position = int(position.max())
+        last = position[output.source_indices[0] // n_pixels] == last_position
+        parts = {name: [getattr(output, name)[:, last]] for name in (*names, "source_indices")}
+        for p in range(last_position):
+            keep = torch.where(position <= p)[0]
+            sub = self.static_core(*(t.index_select(1, keep) for t in tensors))
+            view = keep[sub.source_indices[0] // n_pixels]  # each Gaussian's view in the full pass
+            last = position[view] == p
+            for name in names:
+                parts[name].append(getattr(sub, name)[:, last])
+            parts["source_indices"].append((view * n_pixels + sub.source_indices[0] % n_pixels)[last][None])
+            del sub
+        return replace(output, **{name: torch.cat(value, dim=1) for name, value in parts.items()})
 
     def reconstruct(
         self,
@@ -359,6 +384,12 @@ class KelvinInferenceModel(nn.Module):
                 own_view = torch.tensor([i in own_sensor_idxs for i in sensor_idxs], device=static_mask.device)
                 static_mask = static_mask & own_view[:, None, None]
             static_idx = torch.where(static_mask.reshape(-1))[0]
+            source_origins = None
+            if tag_sources:
+                rays = tensors[3][0].reshape(-1, 6)
+                if output.source_indices is not None:  # sparse: one row per Gaussian, its source pixel's ray
+                    rays = rays[output.source_indices[0].long()]
+                source_origins = rays[static_idx, :3].float()
             static_layer = KelvinStaticLayer(
                 positions=output.positions[0].reshape(-1, 3)[static_idx],
                 rotations=output.rotations[0].reshape(-1, 4)[static_idx],
@@ -367,7 +398,7 @@ class KelvinInferenceModel(nn.Module):
                 rgb=output.rgb[0].reshape(-1, 3)[static_idx],
                 semantic_class=output.semantic_class[0].reshape(-1)[static_idx].unsqueeze(-1).to(torch.uint8),
                 normals=output.normals[0].reshape(-1, 3)[static_idx],
-                source_origins=tensors[3][0].reshape(-1, 6)[static_idx, :3].float() if tag_sources else None,
+                source_origins=source_origins,
                 presence=output.presence[0].reshape(-1, 1)[static_idx] if output.presence is not None else None,
             )
             dynamic_layer = self._empty_dynamic_layer(static_layer.positions.device)
@@ -383,6 +414,9 @@ class KelvinInferenceModel(nn.Module):
                     sky_cubemap=output.sky_cubemap[0],
                     sky_cubemap_mask=output.sky_cubemap_mask[0],
                     affine_matrix=output.affine_matrix[0],
+                    sky_cubemap_observed=(  # optional on the output (older or stand-in cores lack it)
+                        None if (observed := getattr(output, "sky_cubemap_observed", None)) is None else observed[0]
+                    ),
                 )
             )
         return primitives

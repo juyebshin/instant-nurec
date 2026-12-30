@@ -27,6 +27,8 @@ from ncore.data import ConcreteCameraModelParametersUnion  # type: ignore
 from ncore.sensors import CameraModel  # type: ignore
 from instant_nurec.config_schema.predict import PrimitiveMergeConfig
 from instant_nurec.datasets.tracks import CuboidTracks
+from instant_nurec.predict.sky_carve import sky_carved_static_layers
+from instant_nurec.predict.coverage_gate import coverage_gated_static_layers
 from instant_nurec.predict.dynamic_accumulate import accumulate_dynamic_layer, merge_cuboid_tracks
 from instant_nurec.primitives.kelvin_primitive import KelvinDynamicLayer, KelvinInstantNuRecPrimitive, KelvinStaticLayer
 from instant_nurec.utils.trajectory import merge_rig_trajectories, transform_rig_trajectories
@@ -336,6 +338,7 @@ class KelvinPrimitiveMerge:
         primitives_list: list[KelvinInstantNuRecPrimitive],
         batch: InstantNuRecDataBatch,
         own_sensor_idxs: set[int] | None = None,
+        lidar_points_world: torch.Tensor | None = None,
     ) -> tuple[KelvinInstantNuRecPrimitive, InstantNuRecDataBatch]:
         """
         Merge primitives from consecutive chunks (non-overlapping by default; see chunk_overlap_frames) into a
@@ -344,7 +347,9 @@ class KelvinPrimitiveMerge:
         Stage 1 transforms each primitive into the reference frame (first chunk) so they can be
         concatenated; stage 2 dispatches to ``merge_processed_primitives``; stage 3 stitches the
         per-chunk batches into a single merged batch. ``own_sensor_idxs`` (None: all) limits the frusta that decide
-        ownership to those sensors' frames (``PrimitiveMergeConfig.own_camera_ids``).
+        ownership to those sensors' frames (``PrimitiveMergeConfig.own_camera_ids``). ``lidar_points_world`` (m, 3):
+        LiDAR returns in the batch's world frame (that of ``context_rig[k].T_world_base``; PMTIndexDataset moves it to
+        ``meta["world_origin"]``), read only by ``sky_carve_keep_lidar_points``.
         """
         assert len(primitives_list) > 0, "No primitives to merge"
         logger.info(f"Merging {len(primitives_list)} chunks ({sum(len(p) for p in primitives_list)} Gaussians)")
@@ -357,8 +362,12 @@ class KelvinPrimitiveMerge:
                 batch_rig_transforms[b_idx].to(device=primitive.device(), dtype=torch.float32)
             )
 
+        lidar_points = None
+        if lidar_points_world is not None:
+            T = T_world_ref.to(torch.float64).cpu()
+            lidar_points = (lidar_points_world.to(torch.float64).cpu() @ T[:3, :3].T + T[:3, 3]).float()
         merged_primitive = self.merge_processed_primitives(
-            primitives_list, batch_rig_transforms, batch, own_sensor_idxs
+            primitives_list, batch_rig_transforms, batch, own_sensor_idxs, lidar_points=lidar_points
         )
         tracks = None
         if (self.config.accumulate_dynamic or self.config.keep_parked_unmerged) and batch.cuboid_tracks is not None:
@@ -478,7 +487,19 @@ class KelvinPrimitiveMerge:
             weighted_sum += primitive.sky_cubemap * weights
             weight_sum += weights
             merged_mask = torch.maximum(merged_mask, mask)
-        return weighted_sum / weight_sum.clamp_min(1e-8), merged_mask
+        merged = weighted_sum / weight_sum.clamp_min(1e-8)
+        if self.config.sky_merge_observed:
+            # each texel: the mean of the chunks that observed it; texels no chunk observed keep the rule above
+            if any(p.sky_cubemap_observed is None for p in primitives):
+                raise ValueError("sky_merge_observed needs every chunk's sky_cubemap_observed (made by inference)")
+            obs_sum = torch.zeros_like(merged_mask)
+            obs_rgb = torch.zeros_like(weighted_sum)
+            for primitive in primitives:
+                obs = primitive.sky_cubemap_observed.to(obs_sum)
+                obs_rgb += primitive.sky_cubemap * obs
+                obs_sum += obs
+            merged = torch.where(obs_sum > 1e-6, obs_rgb / obs_sum.clamp_min(1e-8), merged)
+        return merged, merged_mask
 
     @torch.autocast(device_type="cuda", enabled=False)
     def _merge_affine_matrices(self, affine_matrices: list[torch.Tensor]) -> tuple[torch.Tensor, list[torch.Tensor]]:
@@ -519,24 +540,51 @@ class KelvinPrimitiveMerge:
         batch_rig_transforms: list[torch.Tensor],
         batch: InstantNuRecDataBatch,
         own_sensor_idxs: set[int] | None = None,
+        lidar_points: torch.Tensor | None = None,
     ) -> KelvinInstantNuRecPrimitive:
         if len(all_primitives) == 1:
+            if self.config.coverage_gate:  # the source tags were made for the gate only
+                p = all_primitives[0]
+                p.static_layer = replace(p.static_layer, source_origins=None)
             return all_primitives[0]
 
-        batch_camera_frustums = build_world_camera_frustums(batch, batch_rig_transforms, own_sensor_idxs)
+        gated = None
+        if self.config.coverage_gate:
+            gated = coverage_gated_static_layers(
+                all_primitives, batch, batch_rig_transforms, cell_px=self.config.coverage_cell_px,
+                min_opacity=self.config.coverage_min_opacity, max_error=self.config.coverage_max_error,
+            )
+        else:
+            batch_camera_frustums = build_world_camera_frustums(batch, batch_rig_transforms, own_sensor_idxs)
 
         all_static_layers: list[KelvinStaticLayer] = []
         all_dynamic_layers: list[KelvinDynamicLayer] = []
         for b_idx, primitive in enumerate(all_primitives):
-            static_layer = primitive.static_layer
-            static_mask = compute_frustum_ownership_mask(
-                b_idx, static_layer.positions, batch_camera_frustums, self.config.frustum_ownership_max_diff_m
-            )
-            all_static_layers.append(static_layer.mask(static_mask))
+            if gated is not None:
+                all_static_layers.append(gated[b_idx])
+            else:
+                static_layer = primitive.static_layer
+                static_mask = compute_frustum_ownership_mask(
+                    b_idx, static_layer.positions, batch_camera_frustums, self.config.frustum_ownership_max_diff_m
+                )
+                all_static_layers.append(static_layer.mask(static_mask))
 
             assert len(primitive.dynamic_layers) == 1, "Dynamic layer association is not supported for now."
             dynamic_layer = primitive.dynamic_layers[0]
             all_dynamic_layers.append(dynamic_layer)
+
+        if self.config.sky_carve:
+            all_static_layers = sky_carved_static_layers(
+                all_primitives, all_static_layers, batch, batch_rig_transforms,
+                max_opacity=self.config.sky_carve_max_opacity, window_px=self.config.sky_carve_window_px,
+                min_votes=self.config.sky_carve_min_votes, frame_stride=self.config.sky_carve_frame_stride,
+                min_distance=self.config.sky_carve_min_distance_m,
+                keep_surface_votes=self.config.sky_carve_keep_surface_votes,
+                surface_rel_tol=self.config.sky_carve_surface_rel_tol,
+                surface_min_opacity=self.config.sky_carve_surface_min_opacity,
+                lidar_points=lidar_points, keep_lidar_points=self.config.sky_carve_keep_lidar_points,
+                keep_lidar_radius_m=self.config.sky_carve_keep_lidar_radius_m,
+            )
 
         # Compute the best affine matrix
         merged_affine_matrix, y_inv_matrices = self._merge_affine_matrices([p.affine_matrix for p in all_primitives])
@@ -550,11 +598,15 @@ class KelvinPrimitiveMerge:
             all_primitives, batch, batch_rig_transforms
         )
 
+        observed = [p.sky_cubemap_observed for p in all_primitives]
         merged_primitive = KelvinInstantNuRecPrimitive(
             static_layer=KelvinStaticLayer.concatenate(all_static_layers),
             dynamic_layers=[KelvinDynamicLayer.concatenate(all_dynamic_layers)],
             sky_cubemap=merged_sky_cubemap,
             sky_cubemap_mask=merged_sky_cubemap_mask,
             affine_matrix=merged_affine_matrix,
+            sky_cubemap_observed=(
+                None if any(o is None for o in observed) else torch.stack([o.float() for o in observed]).amax(0)
+            ),
         )
         return merged_primitive

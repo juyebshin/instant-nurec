@@ -59,6 +59,7 @@ class KelvinStaticOutput:
     sky_cubemap: torch.Tensor
     sky_cubemap_mask: torch.Tensor
     source_indices: torch.Tensor | None = None
+    sky_cubemap_observed: torch.Tensor | None = None  # unsoftened observed-sky mask (B, 6, S, S, 1)
     encoded_latent: KelvinMultiscaleFeaturesLatent | None = None
     presence: torch.Tensor | None = None  # presence-split heads only (KelvinDPTDecoderConfig.presence_split)
 
@@ -175,11 +176,13 @@ class KelvinStaticCore(nn.Module):
                 context_rgb[bidx],
                 semantic_argmax[bidx] == self._SEMANTIC_SKY,
                 semantic_argmax[bidx] == self._SEMANTIC_ROAD,
+                return_observed=True,
             )
             for bidx in range(B)
         ]
         sky_cubemap = torch.stack([item[0] for item in observed_sky], dim=0)
         sky_cubemap_mask = torch.stack([item[1] for item in observed_sky], dim=0)
+        sky_cubemap_observed = torch.stack([item[2] for item in observed_sky], dim=0)
 
         # Point-query replaces the dense Gaussian head with sparse queries.
         point_query_output = None
@@ -243,6 +246,7 @@ class KelvinStaticCore(nn.Module):
                 source_indices=point_query_output.source_indices,
                 sky_cubemap=sky_cubemap,
                 sky_cubemap_mask=sky_cubemap_mask,
+                sky_cubemap_observed=sky_cubemap_observed,
             )
 
         return KelvinStaticOutput(
@@ -256,6 +260,7 @@ class KelvinStaticCore(nn.Module):
             affine_matrix=affine_matrix,
             sky_cubemap=sky_cubemap,
             sky_cubemap_mask=sky_cubemap_mask,
+            sky_cubemap_observed=sky_cubemap_observed,
             encoded_latent=encoded_latent,
             presence=gs_presence,
         )

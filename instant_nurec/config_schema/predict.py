@@ -90,6 +90,101 @@ class PrimitiveMergeConfig(BaseConfigSchema):
         "ownership mask copies the static layer before the transform). On: each chunk's static Gaussians get the same "
         "Y_i^-1, so the merged affine renders them as their own chunk's affine did.",
     )
+    coverage_gate: bool = Field(
+        default=False,
+        description="Off: frustum ownership decides which chunk's static Gaussians are kept (released behaviour). On "
+        "(instant_nurec/predict/coverage_gate.py, ReMemSplat's spatial memory as an untrained hard mask): chunks are "
+        "merged in time order, the static scene kept so far is rendered into each of chunk k's context frames, and "
+        "chunk k's static Gaussians whose source pixel lies in a covered cell (coverage_*) are dropped; frustum "
+        "ownership is not applied. Needs source-tagged static layers, which the predict loop then makes.",
+    )
+    coverage_cell_px: int = Field(
+        default=16,
+        description="With coverage_gate: edge of the square pixel cell the coverage is judged on (16 = the area one "
+        "pq-front query token covers).",
+        gt=0,
+    )
+    coverage_min_opacity: float = Field(
+        default=0.5,
+        description="With coverage_gate: a cell is covered only if the kept scene's mean opacity there is at least this.",
+        ge=0.0,
+        le=1.0,
+    )
+    coverage_max_error: float = Field(
+        default=0.1,
+        description="With coverage_gate: a cell is covered only if the kept scene's mean absolute RGB error against the "
+        "input image (colours in [0, 1], sky and affine composited) is at most this.",
+        ge=0.0,
+    )
+    sky_merge_observed: bool = Field(
+        default=False,
+        description="Off: the merged sky cubemap averages the chunks' skies weighted by their softened sky masks plus "
+        "0.01 (released behaviour). On: each texel averages only the chunks whose unsoftened observed-sky mask "
+        "covers it (primitive.sky_cubemap_observed); texels no chunk observed keep the released rule "
+        "(outputs/merge_diag/sky_followup_pqfront/RESULTS.md). Needs the observed masks, which inference makes.",
+    )
+    sky_carve: bool = Field(
+        default=False,
+        description="Off: no visibility filter (released behaviour). On (instant_nurec/predict/sky_carve.py): after "
+        "ownership, a chunk's static Gaussian is dropped when its centre projects onto open sky in at least "
+        "sky_carve_min_votes context frames of other chunks. Open sky: that chunk's own render has opacity below "
+        "sky_carve_max_opacity over a sky_carve_window_px square, and its unsoftened observed-sky mask covers the "
+        "pixel's ray. Needs the observed masks, which inference makes.",
+    )
+    sky_carve_max_opacity: float = Field(
+        default=0.1, description="With sky_carve: open-sky opacity bound of the deciding chunk's render.", ge=0.0, le=1.0
+    )
+    sky_carve_window_px: int = Field(
+        default=3, description="With sky_carve: every pixel of this odd square must be open.", gt=0
+    )
+    sky_carve_min_votes: int = Field(
+        default=2, description="With sky_carve: open-sky frames needed to drop a Gaussian.", gt=0
+    )
+    sky_carve_frame_stride: int = Field(
+        default=1,
+        description="With sky_carve: decide from every k-th context frame of each chunk (1: all). A stride of 2 "
+        "leaves the odd frames out of the decision, for a held-out check.",
+        gt=0,
+    )
+    sky_carve_min_distance_m: float = Field(
+        default=0.0,
+        description="With sky_carve: a frame votes only for Gaussians whose centre is at least this far (metres) from "
+        "its camera centre, so near structures the deciding chunk leaves open are kept. 0: every distance votes.",
+        ge=0.0,
+    )
+    sky_carve_keep_surface_votes: int = Field(
+        default=0,
+        description="With sky_carve: keep a Gaussian, whatever its open-sky votes, when at least this many of the "
+        "voting context frames of other chunks see a surface at its centre: that chunk's own render is at least "
+        "sky_carve_surface_min_opacity opaque at the centre's pixel, and its expected hit distance is within "
+        "sky_carve_surface_rel_tol of the centre's distance from the camera (outputs/merge_diag/carve_damage_00885/"
+        "RESULTS.md). 0: off, the carve decides on open-sky votes alone.",
+        ge=0,
+    )
+    sky_carve_surface_rel_tol: float = Field(
+        default=0.1,
+        description="With sky_carve_keep_surface_votes: relative distance tolerance of a surface vote.",
+        gt=0.0,
+    )
+    sky_carve_surface_min_opacity: float = Field(
+        default=0.5,
+        description="With sky_carve_keep_surface_votes: render opacity a surface vote needs at the centre's pixel.",
+        gt=0.0,
+        le=1.0,
+    )
+    sky_carve_keep_lidar_points: int = Field(
+        default=0,
+        description="With sky_carve: keep a Gaussian, whatever its open-sky votes, when at least this many LiDAR "
+        "returns lie within sky_carve_keep_lidar_radius_m of its centre (outputs/merge_diag/carve_voters_00885/"
+        "RESULTS.md: the carve drops real structure that far views show at sky brightness). 0: off. Needs the returns "
+        "passed to KelvinPrimitiveMerge.merge_primitives_and_batch (lidar_points_world); no CLI input supplies them.",
+        ge=0,
+    )
+    sky_carve_keep_lidar_radius_m: float = Field(
+        default=0.5,
+        description="With sky_carve_keep_lidar_points: radius (metres) around a Gaussian's centre that counts returns.",
+        gt=0.0,
+    )
 
 
 class PredictConfig(BaseConfigSchema):
@@ -153,6 +248,15 @@ class PredictConfig(BaseConfigSchema):
         "stand in for its own-last copies, so there is no extra forward. Also writes <seq>.proximity.pt, the sidecar "
         "behind tools/viewer.py's 'rgb (proximity)' mode. Off: no extra pass; every other output is the same "
         "either way.",
+    )
+    proximity_render_dynamic: bool = Field(
+        default=False,
+        description="With proximity_render and include_dynamic: also render <seq>.proximity_dynamic.mp4 (and "
+        "proximity_dynamic_images/ with save_video_frames), the proximity render with the merged dynamic layer "
+        "drawn as in <seq>.render.mp4 (the same Gaussians at each frame's mid-exposure time). Static and dynamic are "
+        "rasterised apart and composited per pixel in the order of their expected ray distance "
+        "(proximity_render.depth_composite). Off: no extra video; every other output, <seq>.proximity.mp4 and the "
+        "static-only .proximity.pt sidecar included, is the same either way.",
     )
     source_video: bool = Field(
         default=False,
