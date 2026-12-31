@@ -1,16 +1,17 @@
 # Backup: moving this work to another machine
 
-What to copy to continue on another machine, how big it is, and how to restore it. Measured on 2026-12-20.
-**Nothing has been copied yet; this is the inventory and the procedure.** Sizes are file bytes in GB (10⁹ bytes; `du -h`
-prints GiB, about 7 % smaller numbers).
+What to copy to continue on another machine, how big it is, and how to restore it. Inventory measured on 2026-12-20.
+**On 2026-12-31 the smaller set (OpenScene front cameras) went to Google Drive: see "Copy on Google Drive".** The rest
+of this document is the full inventory and procedure. Sizes are file bytes in GB (10⁹ bytes; `du -h` prints GiB, about
+7 % smaller numbers).
 
 ## Summary
 
 | What | GB | Files | Can it be remade? |
 |---|---|---|---|
-| Code not pushed: work in progress on 2026-12-21 (see "Code") | 0.001 | 9 | **no, it exists only in this working tree** |
+| Code not pushed on 2026-12-21 | 0.001 | 9 | pushed since (2026-12-30, see "Code") |
 | Checkpoints to keep (of 191.9 GB + 35.6 GB in PMT) | 25.8 | 14 | no, except the released weights |
-| Checkpoint of the run in progress | ~3.0 | 1 | see "Checkpoints" |
+| Checkpoint of the run in progress on 2026-12-20 | ~3.0 | 1 | finished since; see "Checkpoints" |
 | Index pickles, `data/index` | 14.1 | 11,220 | yes, CPU only, but needs the raw datasets and labels |
 | Depth labels, `data/moge3` | 908.3 | 2.00 M | only with GPU relabeling |
 | Semantic masks, `data/m2f` | 176.8 | 5.71 M | only with Mask2Former in PseudoMapTrainer |
@@ -21,6 +22,46 @@ prints GiB, about 7 % smaller numbers).
 
 The raw images are **not** in these totals, and neither training nor `--index-path` inference runs without them. The
 indexes read 2,115 GB of images (see "Raw data").
+
+## Copy on Google Drive (2026-12-31)
+
+The smaller set is on Google Drive (rclone remote `gdrive:`, folder `world-x_transfer/`) as two dated bundles. Each
+bundle holds one uncompressed tar with paths relative to `world-x/`, its file list, a per-file md5 list, a README and
+`MD5SUMS`. `rclone check` found 0 differences after each upload.
+
+| Bundle | GB | Files | Holds |
+|---|---|---|---|
+| `inurec_2026-12-30` | 20.50 | 7,996 | the 4 checkpoints below; run logs and resolved configs of every run in `checkpoints/training`; the `data/index/geo/openscene*` pickles and symlinks; the text files of `outputs/` and `results/` |
+| `inurec_labels_2026-12-30` | 223.59 | 1,098,171 | `data/moge3/{meta,field_depth/openscene}`, `data/moge3/align_depth/openscene/*/CAM_{F0,L0,R0}`, `data/m2f/openscene/*/seg_CAM_{F0,L0,R0}` |
+
+The checkpoints were picked per camera variant on 2026-12-28:
+- `checkpoints/pth/instant_nurec_pq_road_1.0.0.pth`, the released pq weights that every pq config initialises from;
+- pq-front: `pmt-openscene-full-sweeps-pqfront-lora-r128-outside20s-reproj-field-12ep` step 3000 (finished);
+- pq-multiview front3: `pmt-openscene-full-sweeps-pqmv-front3-lora-r128-outside20s-reproj-field-12ep` `last.ckpt`
+  (step 1232 of 3000, where its resume config continues), and
+  `pmt-openscene-full-sweeps-pqmv-front3-lora-r128-outside-reproj-8ep` step 2000 (finished and evaluated).
+
+Not on Drive:
+- the raw images (421 GB for the 3 cameras; see "Raw data");
+- the other cameras and rigs;
+- the other checkpoints of "Checkpoints";
+- the srnv field labels (79 GB; `SRNV=1 scripts/index/export_openscene_field.sh` rebuilds them in about 4 h on 32 CPUs).
+
+The parent `world-x` checkout holds the lists and scripts that built the bundles (`outputs/transfer/make_lists.sh`,
+`rclone_backup.sh`). The same Drive folder holds world-x's other sets. To restore, first clone the repo and create both
+path prefixes as in "Restore", then:
+
+```bash
+cd /home1/irteam/workspace
+for b in inurec_2026-12-30 inurec_labels_2026-12-30; do
+  rclone copy gdrive:world-x_transfer/$b <dir>/$b && (cd <dir>/$b && md5sum -c MD5SUMS)
+  tar -xf <dir>/$b/$b.tar -C world-x
+  (cd world-x && md5sum -c --quiet <dir>/$b/$b.files.md5)
+done
+```
+
+On this machine `data/m2f/openscene` is a symlink into PseudoMapTrainer. From the bundle it comes back as a plain
+directory at the same path, which is the path the pickles name.
 
 ## Where the data sits
 
@@ -34,23 +75,21 @@ indexes read 2,115 GB of images (see "Raw data").
 
 ## Code
 
-`pmt-finetune` is pushed to `juyebshin/instant-nurec` with the work up to 2026-12-21, this document included. Two
-pieces still in progress that day were left out and exist only in this working tree:
-- the `--proximity-render-dynamic` change (M1) in `cli.py`, `config_schema/predict.py`, `model/inference.py`,
-  `model/system.py`, `predict/proximity_render.py`, `predict/render_preview.py`, `tools/viewer.py` and
-  `tests/test_proximity_render.py`. The commit holds these files as they were before M1;
-- `docs/generative-completion-roadmap.md`.
+`pmt-finetune` is pushed to `juyebshin/instant-nurec` (a public fork) with all of its work. The
+`--proximity-render-dynamic` change, which this section listed as in progress on 2026-12-21, went in with `59ac2bf` on
+2026-12-30. The generative completion roadmap is no longer in this repo: it moved to a private repo on 2026-12-31
+(`76b660b`).
 
-Commit and push them when they are done, or archive them:
+If later work is not pushed, archive it:
 
 ```bash
 git diff HEAD --binary > $B/wip.patch
 git ls-files -o --exclude-standard -z | tar --null -T - -cf $B/untracked.tar
 ```
 
-Also outside git: `../.claude/CLAUDE.md`, and the Claude memory in
-`~/.claude/projects/-home1-irteam-workspace-world-x-instant-nurec/memory/` (20 kB). The parent repo `world-x` has its own
-uncommitted work, which this document does not cover.
+Three things here are outside this repo's git: `../.claude/CLAUDE.md`, the Claude memory in
+`~/.claude/projects/-home1-irteam-workspace-world-x-instant-nurec/memory/`, and the `sjy-inurec` environment record.
+The parent repo `world-x` keeps copies of all three (`notes/claude/`, `envs/`; see its `docs/workspace-setup.md`).
 
 ## Checkpoints
 
@@ -70,8 +109,14 @@ A training `.ckpt` is about half optimizer state (pa-multiview: 0.90 GB weights 
 | PMT `RoGS/output/inurec_finetune/runs/pmt-av2-pilot-2ep` steps 1000 and 9000 | 4.73 | AV2 pilot baselines of `docs/PMT_FINETUNE.md` |
 | **Total** | **25.75** | |
 
-**Run in progress:** `pmt-openscene-full-sweeps-pqfront-lora-r128-outside-reproj-field-8ep` started on 2026-12-20 18:19
-and had no checkpoint yet when this was written. Copy its step-2000 file when it finishes (~3.0 GB).
+**Runs after this table:**
+- pq-front `…-pqfront-lora-r128-outside-reproj-field-8ep`, in progress on 2026-12-20 and finished since;
+- pq-front `…-reproj-field-12ep` and `…-outside20s-reproj-field-12ep`;
+- pq-multiview front3 `…-reproj-field-8ep` and `…-outside20s-reproj-field-12ep`;
+- the srnv run `…-pqmv-front3-…-reproj-field-srnv-12ep`, stopped at step ~2343. Despite its name it is pq-front on
+  CAM_F0.
+
+None of them is measured here. Of all the checkpoints, only the picks under "Copy on Google Drive" have been copied.
 
 Skip the rest: smoke runs (45.3 GB), intermediate steps, and `last.ckpt` wherever the final step is kept. It is
 byte-identical to the final step in every run except the presence-split arm, where both files are step 500.
@@ -151,6 +196,9 @@ Enough for the `pmt_openscene_full_sweeps_*` configs and E2, which use `CAM_F0` 
 | Images: `sensor_blobs/{sweeps,trainval}/<log>/CAM_{F0,L0,R0}` of the 240 logs in `scripts/data/openscene_lvpgh_logs.txt` | 420.9 |
 
 It leaves out the other 5 cameras, AV2, nuScenes and Waymo, so no multi-rig training.
+
+This is the set now on Google Drive, with one difference: instead of the table's checkpoints, it holds the 4 picked under
+"Copy on Google Drive". With logs, index and text that bundle is 20.5 GB; the labels bundle is 223.6 GB.
 
 ## Not worth copying
 
@@ -250,4 +298,5 @@ Then run one smoke config on a GPU before any long job.
 
 The labels and fine-tuned checkpoints carry the terms of the datasets and models they came from (AV2, nuScenes, Waymo,
 OpenScene / nuPlan, MoGe-3, Mask2Former / Mapillary Vistas, NVIDIA weights); see `.claude/rules/data-licensing.md`.
-Check them before putting a copy on storage other people can reach.
+Check them before putting a copy on storage other people can reach. The Drive bundles' READMEs repeat this and say to keep
+the folder unshared.
